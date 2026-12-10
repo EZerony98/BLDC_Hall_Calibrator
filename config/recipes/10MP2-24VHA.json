@@ -9,7 +9,7 @@
   "rated_speed_rpm": 60867.0,
   "nominal_hall_shift_deg": -150.0,
   "bemf_angle_reference": "input_channels",
-  "ain_range_v": 1.0,
+  "ain_range_v": 10.0,
   "servo_target_rpm": 1800.0,
   "rpm_stable_window": [1650.0, 1950.0],
   "calib_direction": 1,
