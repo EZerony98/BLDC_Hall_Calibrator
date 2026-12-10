@@ -43,6 +43,7 @@ class MainCalibratorWindow(QMainWindow):
         self._confirmed_sn = ""
         self._pending_recipe = ""
         self._closing = False
+        self._research_unlocked = False
         self._direction_capture = 0
         self._next_direction = 0
         self._cw_result = None
@@ -276,13 +277,17 @@ class MainCalibratorWindow(QMainWindow):
             self.stack.setCurrentWidget(self.operator_tabs)
             self.btn_mode_switch.setText("研发分析")
             return
-        password = self.cfg_mgr.engineer_password()
-        entered, ok = QInputDialog.getText(self, "研发权限", "请输入工程师密码", QLineEdit.EchoMode.Password)
-        if not ok:
-            return
-        if not password or entered != password:
-            QMessageBox.warning(self, "研发权限", "工程师密码不正确或尚未配置。")
-            return
+        if not self._research_unlocked:
+            password = self.cfg_mgr.engineer_password()
+            entered, ok = QInputDialog.getText(
+                self, "研发权限", "请输入工程师密码", QLineEdit.EchoMode.Password,
+            )
+            if not ok:
+                return
+            if not password or entered != password:
+                QMessageBox.warning(self, "研发权限", "工程师密码不正确或尚未配置。")
+                return
+            self._research_unlocked = True
         self.stack.setCurrentWidget(self.rd_view)
         self.btn_mode_switch.setText("返回生产")
         if self._latest_reading is not None:

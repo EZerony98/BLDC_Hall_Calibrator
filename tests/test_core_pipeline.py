@@ -185,6 +185,36 @@ class ApplicationTests(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_research_unlock_is_reused_after_returning_to_production(self):
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)
+            shutil.copytree(PROJECT_ROOT / "config", path / "config")
+            window = MainCalibratorWindow(path)
+            password = os.urandom(16).hex()
+            responses = [("", False), ("", True), (password, True)]
+            try:
+                with patch.object(window.cfg_mgr, "engineer_password", return_value=password), \
+                        patch("ui.main_window.QInputDialog.getText", side_effect=responses) as prompt, \
+                        patch("ui.main_window.QMessageBox.warning") as warning:
+                    window.btn_mode_switch.click()
+                    self.assertIs(window.stack.currentWidget(), window.operator_tabs)
+                    warning.assert_not_called()
+
+                    window.btn_mode_switch.click()
+                    self.assertIs(window.stack.currentWidget(), window.operator_tabs)
+                    warning.assert_called_once()
+
+                    window.btn_mode_switch.click()
+                    self.assertIs(window.stack.currentWidget(), window.rd_view)
+                    window.btn_mode_switch.click()
+                    self.assertIs(window.stack.currentWidget(), window.operator_tabs)
+                    window.btn_mode_switch.click()
+                    self.assertIs(window.stack.currentWidget(), window.rd_view)
+                    self.assertEqual(prompt.call_count, 3)
+            finally:
+                window.close()
+
 
 class CurrentDataTests(unittest.TestCase):
     def test_real_16mp2_cw_ccw_pairs_match_handoff_measurements(self):
