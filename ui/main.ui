@@ -1,0 +1,945 @@
+<?xml version='1.0' encoding='utf-8'?>
+<ui version="4.0">
+ <class>CaptureView</class>
+ <widget class="QWidget" name="CaptureView">
+  <layout class="QVBoxLayout" name="rootLayout" stretch="0,0,0,1,0">
+   <property name="leftMargin">
+    <number>22</number>
+   </property>
+   <property name="topMargin">
+    <number>17</number>
+   </property>
+   <property name="rightMargin">
+    <number>22</number>
+   </property>
+   <property name="bottomMargin">
+    <number>12</number>
+   </property>
+   <property name="spacing">
+    <number>12</number>
+   </property>
+   <item>
+    <layout class="QHBoxLayout" name="headerLayout">
+     <property name="spacing">
+      <number>14</number>
+     </property>
+     <item>
+      <layout class="QVBoxLayout" name="titleLayout">
+       <property name="spacing">
+        <number>4</number>
+       </property>
+       <item>
+        <widget class="QLabel" name="pageTitle">
+         <property name="text">
+          <string>霍尔磁钢实测</string>
+         </property>
+         <property name="role" stdset="0">
+          <string notr="true">title</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QLabel" name="deviceDetail">
+         <property name="text">
+          <string>LabJack T7</string>
+         </property>
+         <property name="role" stdset="0">
+          <string notr="true">muted</string>
+         </property>
+         <property name="textFormat">
+          <enum>Qt::PlainText</enum>
+         </property>
+        </widget>
+       </item>
+      </layout>
+     </item>
+     <item>
+      <spacer name="headerSpace">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+      </spacer>
+     </item>
+     <item alignment="Qt::AlignVCenter">
+      <widget class="QLabel" name="connectionBadge">
+       <property name="text">
+        <string>未连接</string>
+       </property>
+       <property name="alignment">
+        <set>Qt::AlignCenter</set>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <widget class="QFrame" name="controlPanel">
+     <property name="role" stdset="0">
+      <string notr="true">panel</string>
+     </property>
+     <layout class="QHBoxLayout" name="controlsLayout">
+      <property name="leftMargin">
+       <number>14</number>
+      </property>
+      <property name="topMargin">
+       <number>8</number>
+      </property>
+      <property name="rightMargin">
+       <number>14</number>
+      </property>
+      <property name="bottomMargin">
+       <number>8</number>
+      </property>
+      <property name="spacing">
+       <number>10</number>
+      </property>
+      <item>
+       <widget class="QLabel" name="modelLabel">
+        <property name="text">
+         <string>机型</string>
+        </property>
+        <property name="role" stdset="0">
+         <string notr="true">muted</string>
+        </property>
+        <property name="buddy">
+         <cstring>recipeCombo</cstring>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QComboBox" name="recipeCombo">
+        <property name="minimumSize">
+         <size>
+          <width>152</width>
+          <height>30</height>
+         </size>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QLabel" name="recipeDetail">
+        <property name="text">
+         <string />
+        </property>
+        <property name="role" stdset="0">
+         <string notr="true">muted</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <spacer name="toolbarSpace">
+        <property name="orientation">
+         <enum>Qt::Horizontal</enum>
+        </property>
+       </spacer>
+      </item>
+      <item>
+       <widget class="QPushButton" name="startButton">
+        <property name="text">
+         <string>开始采集</string>
+        </property>
+        <property name="toolTip">
+         <string>连续读取 LabJack T7</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="stopButton">
+        <property name="text">
+         <string>停止采集</string>
+        </property>
+        <property name="toolTip">
+         <string>停止 T7 采集并保留最后一帧</string>
+        </property>
+       </widget>
+      </item>
+      <item>
+       <widget class="QPushButton" name="saveButton">
+        <property name="text">
+         <string>保存当前帧</string>
+        </property>
+        <property name="toolTip">
+         <string>保存当前显示的实测原始数据</string>
+        </property>
+       </widget>
+      </item>
+     </layout>
+    </widget>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="metricsLayout" stretch="1,1,1,1">
+     <property name="spacing">
+      <number>10</number>
+     </property>
+     <item>
+      <widget class="QFrame" name="rateCard">
+       <property name="role" stdset="0">
+        <string notr="true">panel</string>
+       </property>
+       <layout class="QVBoxLayout" name="rateLayout">
+        <property name="leftMargin">
+         <number>13</number>
+        </property>
+        <property name="topMargin">
+         <number>10</number>
+        </property>
+        <property name="rightMargin">
+         <number>12</number>
+        </property>
+        <property name="bottomMargin">
+         <number>10</number>
+        </property>
+        <property name="spacing">
+         <number>3</number>
+        </property>
+        <item>
+         <widget class="QLabel" name="rateCaption">
+          <property name="text">
+           <string>实际扫描率</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">muted</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="rateNumberLayout">
+          <property name="spacing">
+           <number>7</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="rateValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">measurement</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="rateUnit">
+            <property name="text">
+             <string>次/秒</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">unit</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="rateSpace">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QFrame" name="rpmCard">
+       <property name="role" stdset="0">
+        <string notr="true">panel</string>
+       </property>
+       <layout class="QVBoxLayout" name="rpmLayout">
+        <property name="leftMargin">
+         <number>13</number>
+        </property>
+        <property name="topMargin">
+         <number>10</number>
+        </property>
+        <property name="rightMargin">
+         <number>12</number>
+        </property>
+        <property name="bottomMargin">
+         <number>10</number>
+        </property>
+        <property name="spacing">
+         <number>3</number>
+        </property>
+        <item>
+         <widget class="QLabel" name="rpmCaption">
+          <property name="text">
+           <string>实测转速</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">muted</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="rpmNumberLayout">
+          <property name="spacing">
+           <number>7</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="rpmValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">measurement</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="rpmUnit">
+            <property name="text">
+             <string>rpm</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">unit</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="rpmSpace">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QFrame" name="phasorCard">
+       <property name="role" stdset="0">
+        <string notr="true">panel</string>
+       </property>
+       <layout class="QVBoxLayout" name="phasorLayout">
+        <property name="leftMargin">
+         <number>13</number>
+        </property>
+        <property name="topMargin">
+         <number>10</number>
+        </property>
+        <property name="rightMargin">
+         <number>12</number>
+        </property>
+        <property name="bottomMargin">
+         <number>10</number>
+        </property>
+        <property name="spacing">
+         <number>3</number>
+        </property>
+        <item>
+         <widget class="QLabel" name="phasorCaption">
+          <property name="text">
+           <string>同步相量角</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">muted</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="phasorNumberLayout">
+          <property name="spacing">
+           <number>7</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="phasorValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">measurement</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="phasorUnit">
+            <property name="text">
+             <string>°</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">unit</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="phasorSpace">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+     <item>
+      <widget class="QFrame" name="deltaCard">
+       <property name="role" stdset="0">
+        <string notr="true">panel</string>
+       </property>
+       <layout class="QVBoxLayout" name="deltaLayout">
+        <property name="leftMargin">
+         <number>13</number>
+        </property>
+        <property name="topMargin">
+         <number>10</number>
+        </property>
+        <property name="rightMargin">
+         <number>12</number>
+        </property>
+        <property name="bottomMargin">
+         <number>10</number>
+        </property>
+        <property name="spacing">
+         <number>3</number>
+        </property>
+        <item>
+         <widget class="QLabel" name="deltaCaption">
+          <property name="text">
+           <string>距目标电角</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">muted</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QHBoxLayout" name="deltaNumberLayout">
+          <property name="spacing">
+           <number>7</number>
+          </property>
+          <item>
+           <widget class="QLabel" name="deltaValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">measurement</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <widget class="QLabel" name="deltaUnit">
+            <property name="text">
+             <string>°</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">unit</string>
+            </property>
+           </widget>
+          </item>
+          <item>
+           <spacer name="deltaSpace">
+            <property name="orientation">
+             <enum>Qt::Horizontal</enum>
+            </property>
+           </spacer>
+          </item>
+         </layout>
+        </item>
+       </layout>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="bodyLayout" stretch="4,1">
+     <property name="spacing">
+      <number>12</number>
+     </property>
+     <item>
+      <layout class="QVBoxLayout" name="plotsLayout" stretch="3,2">
+       <property name="spacing">
+        <number>12</number>
+       </property>
+       <item>
+        <widget class="QFrame" name="bemfCard">
+         <property name="role" stdset="0">
+          <string notr="true">panel</string>
+         </property>
+         <layout class="QVBoxLayout" name="bemfLayout" stretch="0,1">
+          <property name="leftMargin">
+           <number>14</number>
+          </property>
+          <property name="topMargin">
+           <number>11</number>
+          </property>
+          <property name="rightMargin">
+           <number>14</number>
+          </property>
+          <property name="bottomMargin">
+           <number>10</number>
+          </property>
+          <property name="spacing">
+           <number>7</number>
+          </property>
+          <item>
+           <layout class="QHBoxLayout" name="bemfHeading">
+            <property name="spacing">
+             <number>10</number>
+            </property>
+            <item>
+             <widget class="QLabel" name="bemfTitle">
+              <property name="text">
+               <string>三相反电势</string>
+              </property>
+              <property name="role" stdset="0">
+               <string notr="true">section</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <spacer name="bemfSpace">
+              <property name="orientation">
+               <enum>Qt::Horizontal</enum>
+              </property>
+             </spacer>
+            </item>
+            <item>
+             <widget class="QLabel" name="bemfCaption">
+              <property name="text">
+               <string>T7 端电压</string>
+              </property>
+              <property name="role" stdset="0">
+               <string notr="true">muted</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </item>
+          <item>
+           <widget class="QWidget" name="bemfPlotHost">
+            <property name="minimumSize">
+             <size>
+              <width>0</width>
+              <height>95</height>
+             </size>
+            </property>
+            <layout class="QVBoxLayout" name="bemfPlotLayout">
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+            </layout>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+       <item>
+        <widget class="QFrame" name="hallCard">
+         <property name="role" stdset="0">
+          <string notr="true">panel</string>
+         </property>
+         <layout class="QVBoxLayout" name="hallLayout" stretch="0,1">
+          <property name="leftMargin">
+           <number>14</number>
+          </property>
+          <property name="topMargin">
+           <number>11</number>
+          </property>
+          <property name="rightMargin">
+           <number>14</number>
+          </property>
+          <property name="bottomMargin">
+           <number>10</number>
+          </property>
+          <property name="spacing">
+           <number>7</number>
+          </property>
+          <item>
+           <layout class="QHBoxLayout" name="hallHeading">
+            <property name="spacing">
+             <number>10</number>
+            </property>
+            <item>
+             <widget class="QLabel" name="hallTitle">
+              <property name="text">
+               <string>霍尔信号</string>
+              </property>
+              <property name="role" stdset="0">
+               <string notr="true">section</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <spacer name="hallSpace">
+              <property name="orientation">
+               <enum>Qt::Horizontal</enum>
+              </property>
+             </spacer>
+            </item>
+            <item>
+             <widget class="QLabel" name="hallCaption">
+              <property name="text">
+               <string>逻辑电平</string>
+              </property>
+              <property name="role" stdset="0">
+               <string notr="true">muted</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
+          </item>
+          <item>
+           <widget class="QWidget" name="hallPlotHost">
+            <property name="minimumSize">
+             <size>
+              <width>0</width>
+              <height>95</height>
+             </size>
+            </property>
+            <layout class="QVBoxLayout" name="hallPlotLayout">
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+            </layout>
+           </widget>
+          </item>
+         </layout>
+        </widget>
+       </item>
+      </layout>
+     </item>
+     <item>
+      <widget class="QFrame" name="signalCard">
+       <property name="role" stdset="0">
+        <string notr="true">panel</string>
+       </property>
+       <property name="minimumSize">
+        <size>
+         <width>215</width>
+         <height>0</height>
+        </size>
+       </property>
+       <property name="maximumSize">
+        <size>
+         <width>285</width>
+         <height>16777215</height>
+        </size>
+       </property>
+       <layout class="QVBoxLayout" name="signalsLayout">
+        <property name="leftMargin">
+         <number>15</number>
+        </property>
+        <property name="topMargin">
+         <number>13</number>
+        </property>
+        <property name="rightMargin">
+         <number>15</number>
+        </property>
+        <property name="bottomMargin">
+         <number>13</number>
+        </property>
+        <property name="spacing">
+         <number>10</number>
+        </property>
+        <item>
+         <widget class="QLabel" name="signalHeading">
+          <property name="text">
+           <string>通道读数</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">section</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QLabel" name="bemfReadingsTitle">
+          <property name="text">
+           <string>反电势峰峰值</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">muted</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QGridLayout" name="bemfGrid" columnstretch="1,0">
+          <property name="verticalSpacing">
+           <number>8</number>
+          </property>
+          <property name="horizontalSpacing">
+           <number>14</number>
+          </property>
+          <item row="0" column="0">
+           <widget class="QLabel" name="bemfUChannel">
+            <property name="text">
+             <string>U  ·  AIN0</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">signal0</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="1">
+           <widget class="QLabel" name="bemfUValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">channelValue</string>
+            </property>
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="0">
+           <widget class="QLabel" name="bemfVChannel">
+            <property name="text">
+             <string>V  ·  AIN1</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">signal1</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="1">
+           <widget class="QLabel" name="bemfVValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">channelValue</string>
+            </property>
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="0">
+           <widget class="QLabel" name="bemfWChannel">
+            <property name="text">
+             <string>W  ·  AIN2</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">signal2</string>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="1">
+           <widget class="QLabel" name="bemfWValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">channelValue</string>
+            </property>
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <widget class="QFrame" name="signalDivider">
+          <property name="frameShape">
+           <enum>QFrame::HLine</enum>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <widget class="QLabel" name="hallReadingsTitle">
+          <property name="text">
+           <string>霍尔末样</string>
+          </property>
+          <property name="role" stdset="0">
+           <string notr="true">muted</string>
+          </property>
+         </widget>
+        </item>
+        <item>
+         <layout class="QGridLayout" name="hallGrid" columnstretch="1,0">
+          <property name="verticalSpacing">
+           <number>8</number>
+          </property>
+          <property name="horizontalSpacing">
+           <number>14</number>
+          </property>
+          <item row="0" column="0">
+           <widget class="QLabel" name="hallAChannel">
+            <property name="text">
+             <string>A  ·  FIO0</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">signal0</string>
+            </property>
+           </widget>
+          </item>
+          <item row="0" column="1">
+           <widget class="QLabel" name="hallAValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">channelValue</string>
+            </property>
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="0">
+           <widget class="QLabel" name="hallBChannel">
+            <property name="text">
+             <string>B  ·  FIO1</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">signal1</string>
+            </property>
+           </widget>
+          </item>
+          <item row="1" column="1">
+           <widget class="QLabel" name="hallBValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">channelValue</string>
+            </property>
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="0">
+           <widget class="QLabel" name="hallCChannel">
+            <property name="text">
+             <string>C  ·  FIO2</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">signal2</string>
+            </property>
+           </widget>
+          </item>
+          <item row="2" column="1">
+           <widget class="QLabel" name="hallCValue">
+            <property name="text">
+             <string>—</string>
+            </property>
+            <property name="role" stdset="0">
+             <string notr="true">channelValue</string>
+            </property>
+            <property name="alignment">
+             <set>Qt::AlignRight|Qt::AlignVCenter</set>
+            </property>
+           </widget>
+          </item>
+         </layout>
+        </item>
+        <item>
+         <spacer name="signalBottomSpace">
+          <property name="orientation">
+           <enum>Qt::Vertical</enum>
+          </property>
+         </spacer>
+        </item>
+        <item>
+         <widget class="QFrame" name="analysisBox">
+          <property name="role" stdset="0">
+           <string notr="true">analysis</string>
+          </property>
+          <layout class="QVBoxLayout" name="analysisLayout">
+           <property name="leftMargin">
+            <number>11</number>
+           </property>
+           <property name="topMargin">
+            <number>9</number>
+           </property>
+           <property name="rightMargin">
+            <number>11</number>
+           </property>
+           <property name="bottomMargin">
+            <number>9</number>
+           </property>
+           <property name="spacing">
+            <number>5</number>
+           </property>
+           <item>
+            <widget class="QLabel" name="analysisHeading">
+             <property name="text">
+              <string>测角状态</string>
+             </property>
+             <property name="role" stdset="0">
+              <string notr="true">section</string>
+             </property>
+            </widget>
+           </item>
+           <item>
+            <widget class="QLabel" name="analysisNote">
+             <property name="text">
+              <string>等待采集</string>
+             </property>
+             <property name="role" stdset="0">
+              <string notr="true">muted</string>
+             </property>
+             <property name="wordWrap">
+              <bool>true</bool>
+             </property>
+            </widget>
+           </item>
+          </layout>
+         </widget>
+        </item>
+       </layout>
+      </widget>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="footerLayout" stretch="1,0">
+     <property name="spacing">
+      <number>12</number>
+     </property>
+     <item>
+      <widget class="QLabel" name="messageLabel">
+       <property name="text">
+        <string>在工装侧手动反拖，点击开始采集查看波形。</string>
+       </property>
+       <property name="role" stdset="0">
+        <string notr="true">muted</string>
+       </property>
+       <property name="wordWrap">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="frameDetail">
+       <property name="text">
+        <string>等待首帧</string>
+       </property>
+       <property name="role" stdset="0">
+        <string notr="true">muted</string>
+       </property>
+      </widget>
+     </item>
+    </layout>
+   </item>
+  </layout>
+ </widget>
+ <resources />
+ <connections />
+</ui>

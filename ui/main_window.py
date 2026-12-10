@@ -1,0 +1,441 @@
+"""实测采集、生产记录及研发分析的主窗口。"""
+
+import time
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtWidgets import (
+    QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
+    QMessageBox, QPushButton, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from models.acquisition import AcquisitionReading
+from models.calibration import MotorRecipe
+from services.acquisition_service import combine_bidirectional_measurements
+from services.config_service import ConfigAndRecipeManager
+from services.database import CalibrationDatabase
+from ui.analysis_theme import INDUSTRIAL_DARK_QSS
+from ui.capture_view import CaptureView
+from ui.production_view import ProductionOperatorView
+from ui.rd_view import RdEngineerWorkspace
+from ui.theme import ACQUISITION_QSS
+from workers.acquisition_worker import ManualRecordWorker
+
+
+class MainCalibratorWindow(QMainWindow):
+    def __init__(self, base_dir: Path) -> None:
+        super().__init__()
+        self.base_dir = base_dir
+        self.cfg_mgr = ConfigAndRecipeManager(base_dir)
+        self.db = CalibrationDatabase(base_dir / "data" / "calibrator.db")
+        self.capture = CaptureView(base_dir, self.cfg_mgr)
+        self.ui = self.capture.ui
+        self.active_recipe = self.cfg_mgr.get_recipe(self.ui.recipeCombo.currentText()) or MotorRecipe()
+        self.prod_view = ProductionOperatorView(self.db, self.active_recipe)
+        self.rd_view = RdEngineerWorkspace(
+            base_dir, self.cfg_mgr, self.db, self.active_recipe,
+            self._request_single_capture, self._request_bidirectional, self._on_recipe_saved,
+        )
+
+        self._latest_reading = None
+        self._record_worker = None
+        self._plc_worker = None
+        self._confirmed_sn = ""
+        self._pending_recipe = ""
+        self._closing = False
+        self._direction_capture = 0
+        self._next_direction = 0
+        self._cw_result = None
+        self._single_requested = False
+
+        self.setWindowTitle("BLDC 霍尔磁钢标定上位机")
+        self.resize(1320, 870)
+        self.setMinimumSize(1000, 690)
+        self.setStyleSheet(ACQUISITION_QSS)
+        self.prod_view.setStyleSheet(INDUSTRIAL_DARK_QSS)
+        self.rd_view.setStyleSheet(INDUSTRIAL_DARK_QSS)
+        self._build_shell()
+        self.capture.reading_ready.connect(self._on_reading)
+        self.capture.activity_changed.connect(self._on_activity_changed)
+        self.rd_view.activity_changed.connect(self._on_activity_changed)
+        self.capture.acquisition_finished.connect(self._on_capture_finished)
+        self.ui.recipeCombo.currentTextChanged.connect(self._recipe_changed)
+        self.prod_view.btn_record.clicked.connect(self._record_current)
+        self.live_record_button.clicked.connect(self._record_current)
+        self._refresh_controls()
+
+    def _build_shell(self) -> None:
+        shell = QWidget()
+        shell.setObjectName("appShell")
+        self.setCentralWidget(shell)
+        column = QVBoxLayout(shell)
+        column.setContentsMargins(16, 12, 16, 9)
+        column.setSpacing(8)
+
+        toolbar = QFrame()
+        toolbar.setProperty("role", "panel")
+        row = QHBoxLayout(toolbar)
+        row.setContentsMargins(12, 8, 12, 8)
+        row.addWidget(QLabel("电机 SN"))
+        self.sn_edit = QLineEdit()
+        self.sn_edit.setObjectName("serialNumberEdit")
+        self.sn_edit.setPlaceholderText("手动输入，或扫码后回车")
+        self.sn_edit.setClearButtonEnabled(True)
+        self.sn_edit.setMinimumWidth(205)
+        self.sn_edit.returnPressed.connect(self._confirm_serial)
+        self.sn_edit.textChanged.connect(self._on_serial_edited)
+        row.addWidget(self.sn_edit, stretch=1)
+
+        self.btn_confirm_sn = QPushButton("确认 SN")
+        self.btn_confirm_sn.clicked.connect(self._confirm_serial)
+        row.addWidget(self.btn_confirm_sn)
+        row.addSpacing(8)
+        row.addWidget(self.ui.modelLabel)
+        row.addWidget(self.ui.recipeCombo)
+        row.addWidget(self.ui.recipeDetail)
+
+        self.btn_plc = QPushButton("启用 PLC 闭环")
+        self.btn_plc.clicked.connect(self._toggle_plc)
+        self.btn_plc.setVisible(bool(self.cfg_mgr.settings["omron_plc"].get("enabled", False)))
+        row.addWidget(self.btn_plc)
+        self.btn_mode_switch = QPushButton("研发分析")
+        self.btn_mode_switch.clicked.connect(self._toggle_research)
+        row.addWidget(self.btn_mode_switch)
+        column.addWidget(toolbar)
+
+        self.status = QLabel("手动反拖 · 可直接查看波形，确认 SN 后可保存实测记录")
+        self.status.setProperty("role", "muted")
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
+        self.status.setWordWrap(True)
+        column.addWidget(self.status)
+
+        self.operator_tabs = QTabWidget()
+        self.operator_tabs.setObjectName("operatorTabs")
+        self.operator_tabs.setDocumentMode(True)
+        self.operator_tabs.tabBar().setDrawBase(False)
+        self.operator_tabs.setStyleSheet(
+            "QTabWidget#operatorTabs::pane { border:0; }"
+            "QTabBar::tab { color:#a2b4c9; background:#142236; "
+            "padding:7px 15px; margin-right:3px; border-radius:5px; }"
+            "QTabBar::tab:selected { color:#79ddf6; background:#1c364c; }"
+        )
+        self.operator_tabs.addTab(self.capture, "实时采集")
+        self.operator_tabs.addTab(self.prod_view, "标定与记录")
+        self.live_record_button = QPushButton("记录本次测量")
+        self.ui.controlsLayout.addWidget(self.live_record_button)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.operator_tabs)
+        self.stack.addWidget(self.rd_view)
+        column.addWidget(self.stack, stretch=1)
+
+    def _on_serial_edited(self) -> None:
+        self._refresh_controls()
+
+    @Slot()
+    def _confirm_serial(self) -> None:
+        sn = self.sn_edit.text().strip()
+        if self._closing or self._record_worker is not None:
+            return
+        if not sn:
+            self.status.setText("输入或扫描电机 SN 后按回车")
+            return
+        if sn == self._confirmed_sn:
+            return
+        if self._plc_worker is not None and self._confirmed_sn:
+            self.status.setText("当前工件正在闭环，结束后可确认下一台 SN")
+            return
+        if self.db.barcode_exists(sn):
+            answer = QMessageBox.question(self, "重复 SN", f"{sn} 已有合格实测记录。是否复测？")
+            if answer != QMessageBox.StandardButton.Yes:
+                self.sn_edit.setText(self._confirmed_sn)
+                self.sn_edit.selectAll()
+                return
+
+        self._confirmed_sn = sn
+        self.sn_edit.setText(sn)
+        self.capture.serial_number = sn
+        self.capture.serial_since = time.time()
+        self._latest_reading = None
+        self.prod_view.clear_measurement(f"已登记 SN {sn} · 等待测量")
+        matched = self.cfg_mgr.match_recipe_by_barcode(sn)
+        if matched is not None and matched.model_code != self.active_recipe.model_code:
+            if self.capture.acquiring:
+                self._pending_recipe = matched.model_code
+                self.capture.stop_acquisition()
+                self.status.setText(f"SN {sn} 匹配 {matched.model_code}，正在切换采集配置")
+                self._refresh_controls()
+                return
+            self.ui.recipeCombo.setCurrentText(matched.model_code)
+        self._update_station_job()
+        self.status.setText(f"已确认 SN {sn} · {self.active_recipe.model_code}")
+        self._refresh_controls()
+
+    def _recipe_changed(self, code: str) -> None:
+        recipe = self.cfg_mgr.get_recipe(code)
+        if recipe is None:
+            return
+        self.active_recipe = recipe
+        self._latest_reading = None
+        self.capture.serial_since = time.time()
+        self.prod_view.set_recipe(recipe)
+        self.rd_view.load_recipe_into_form(recipe)
+        self._update_station_job()
+        self._refresh_controls()
+
+    def _on_recipe_saved(self, recipe: MotorRecipe) -> None:
+        if self.capture.acquiring:
+            self._pending_recipe = recipe.model_code
+            self.capture.stop_acquisition()
+            return
+        self._select_saved_recipe(recipe.model_code)
+
+    def _select_saved_recipe(self, code: str) -> None:
+        combo = self.ui.recipeCombo
+        if combo.findText(code) < 0:
+            combo.addItem(code)
+        if combo.currentText() == code:
+            self.capture._show_recipe()
+            self._recipe_changed(code)
+        else:
+            combo.setCurrentText(code)
+
+    @Slot(object)
+    def _on_reading(self, reading: AcquisitionReading) -> None:
+        self._apply_reading(reading, [])
+        if self._single_requested:
+            self._single_requested = False
+            if reading.result is None:
+                self.status.setText(reading.analysis_note)
+        if self._direction_capture:
+            self._finish_direction_capture(reading)
+
+    def _apply_reading(self, reading: AcquisitionReading, iterations: list) -> None:
+        self._latest_reading = reading
+        result = reading.result
+        if result is None:
+            self.prod_view.clear_measurement(reading.analysis_note)
+        else:
+            self.prod_view.on_measurement(reading.frame, result, iterations)
+        if self.stack.currentWidget() is self.rd_view and not self.rd_view.displaying_file:
+            if result is not None and result.angle_valid:
+                self.rd_view.on_measurement(reading.frame, result, iterations)
+            else:
+                self.rd_view.show_raw_reading(reading.frame, reading.analysis_note)
+        self._refresh_controls()
+
+    def _can_record(self) -> bool:
+        return (
+            not self._closing and self._record_worker is None and self._plc_worker is None
+            and bool(self._confirmed_sn) and self.sn_edit.text().strip() == self._confirmed_sn
+            and self._latest_reading is not None and self._latest_reading.result is not None
+            and self.capture.captured_serial == self._confirmed_sn
+            and self.capture.captured_model == self.active_recipe.model_code
+        )
+
+    @Slot()
+    def _record_current(self) -> None:
+        if not self._can_record():
+            return
+        reading = self._latest_reading
+        worker = ManualRecordWorker(
+            self.db, self.base_dir, self._confirmed_sn, self.active_recipe,
+            reading.frame, reading.result, self,
+        )
+        worker.saved.connect(self._on_manual_record_saved)
+        worker.failed.connect(self.status.setText)
+        worker.finished.connect(self._on_record_finished)
+        self._record_worker = worker
+        self.status.setText(f"正在保存 SN {self._confirmed_sn} 的实测记录")
+        self._refresh_controls()
+        worker.start()
+
+    @Slot(str, str, object)
+    def _on_manual_record_saved(self, status: str, message: str, result) -> None:
+        self.prod_view.on_cycle_finished(status, message, result, [])
+        self.status.setText(f"{message} · {status}")
+        self._consume_serial()
+
+    def _consume_serial(self) -> None:
+        self._confirmed_sn = ""
+        self.capture.serial_number = ""
+        self.capture.serial_since = time.time()
+        self.sn_edit.clear()
+        self.sn_edit.setFocus()
+        self._update_station_job()
+
+    @Slot()
+    def _on_record_finished(self) -> None:
+        worker = self._record_worker
+        self._record_worker = None
+        worker.deleteLater()
+        self._on_activity_changed()
+
+    @Slot()
+    def _toggle_research(self) -> None:
+        if self.stack.currentWidget() is self.rd_view:
+            self.stack.setCurrentWidget(self.operator_tabs)
+            self.btn_mode_switch.setText("研发分析")
+            return
+        password = self.cfg_mgr.engineer_password()
+        entered, ok = QInputDialog.getText(self, "研发权限", "请输入工程师密码", QLineEdit.EchoMode.Password)
+        if not ok:
+            return
+        if not password or entered != password:
+            QMessageBox.warning(self, "研发权限", "工程师密码不正确或尚未配置。")
+            return
+        self.stack.setCurrentWidget(self.rd_view)
+        self.btn_mode_switch.setText("返回生产")
+        if self._latest_reading is not None:
+            self._apply_reading(self._latest_reading, [])
+
+    def _request_single_capture(self) -> None:
+        self.rd_view.displaying_file = False
+        self._single_requested = True
+        self.capture.request_single_frame()
+
+    def _request_bidirectional(self) -> None:
+        if self._direction_capture or self._next_direction:
+            return
+        self._cw_result = None
+        self.rd_view.displaying_file = False
+        self._next_direction = 1
+        if self.capture.acquiring:
+            self.capture.stop_acquisition()
+        else:
+            self._prompt_for_direction()
+
+    def _prompt_for_direction(self) -> None:
+        if self._closing or not self._next_direction:
+            return
+        direction, self._next_direction = self._next_direction, 0
+        text = "CW" if direction == 1 else "CCW"
+        answer = QMessageBox.question(
+            self, "双向实测", f"在工装侧手动切换至 {text} 并稳定反拖后，点击 Yes 采集。",
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._direction_capture = direction
+            self.capture.request_single_frame()
+        self._refresh_controls()
+
+    def _finish_direction_capture(self, reading: AcquisitionReading) -> None:
+        direction, self._direction_capture = self._direction_capture, 0
+        result = reading.result
+        if result is None or not result.angle_valid or result.direction != direction:
+            self.status.setText(reading.analysis_note or "本帧转向与要求不符，请重新执行双向测量")
+        elif direction == 1:
+            self._cw_result = result
+            self._next_direction = -1
+        elif self._cw_result is not None:
+            measurement = combine_bidirectional_measurements(self._cw_result, result)
+            self._cw_result = None
+            QTimer.singleShot(0, lambda: self.rd_view.on_bidir_result(measurement))
+
+    @Slot()
+    def _on_capture_finished(self) -> None:
+        self._single_requested = False
+        self._direction_capture = 0
+        if self._pending_recipe:
+            code, self._pending_recipe = self._pending_recipe, ""
+            self._select_saved_recipe(code)
+            self.status.setText(f"已切换至 {code}，可开始采集")
+        if self._next_direction:
+            QTimer.singleShot(0, self._prompt_for_direction)
+        self._refresh_controls()
+
+    @Slot()
+    def _toggle_plc(self) -> None:
+        if self._plc_worker is not None:
+            self._plc_worker.stop()
+            self.btn_plc.setEnabled(False)
+            return
+        if not self.cfg_mgr.settings["omron_plc"].get("enabled") or self.capture.busy:
+            return
+        from workers.station_controller import StationCoordinatorWorker
+
+        worker = StationCoordinatorWorker(self.base_dir, self.cfg_mgr.settings, self.active_recipe, self.db, self)
+        self._plc_worker = worker
+        worker.snapshot_ready.connect(self.prod_view.on_plc_snapshot)
+        worker.reading_ready.connect(self._on_station_reading)
+        worker.cycle_finished.connect(self._on_station_cycle_finished)
+        worker.message_ready.connect(self.status.setText)
+        worker.finished.connect(self._on_plc_finished)
+        self.capture.set_manual_enabled(False)
+        self.prod_view.set_automatic(True)
+        self.operator_tabs.setCurrentWidget(self.prod_view)
+        self._update_station_job()
+        self.btn_plc.setText("退出 PLC 闭环")
+        worker.start()
+        self._refresh_controls()
+
+    def _update_station_job(self) -> None:
+        if self._plc_worker is not None:
+            self._plc_worker.set_job(self.active_recipe, self._confirmed_sn)
+
+    @Slot(object, list)
+    def _on_station_reading(self, reading, iterations) -> None:
+        self._apply_reading(reading, iterations)
+
+    @Slot(str, str, object, list)
+    def _on_station_cycle_finished(self, status: str, message: str, result, steps) -> None:
+        self.prod_view.on_cycle_finished(status, message, result, steps)
+        self._consume_serial()
+
+    @Slot()
+    def _on_plc_finished(self) -> None:
+        worker = self._plc_worker
+        self._plc_worker = None
+        worker.deleteLater()
+        self.capture.set_manual_enabled(True)
+        self.prod_view.set_automatic(False)
+        self.btn_plc.setText("启用 PLC 闭环")
+        self._on_activity_changed()
+
+    def _refresh_controls(self) -> None:
+        ready = not self._closing and self._record_worker is None
+        self.sn_edit.setEnabled(ready)
+        self.btn_confirm_sn.setEnabled(ready and bool(self.sn_edit.text().strip()))
+        can_record = self._can_record()
+        self.prod_view.btn_record.setEnabled(can_record)
+        self.live_record_button.setEnabled(can_record)
+        if self._plc_worker is not None:
+            self.ui.recipeCombo.setEnabled(not self._closing and not self._confirmed_sn)
+        can_research_capture = not self._closing and not self.rd_view.busy and self._plc_worker is None and not (
+            self._direction_capture or self._next_direction
+        )
+        self.rd_view.btn_single.setEnabled(can_research_capture)
+        self.rd_view.btn_bidir.setEnabled(can_research_capture)
+        if self._plc_worker is None:
+            self.btn_plc.setEnabled(not self._closing and not self.capture.busy)
+
+    @Slot()
+    def _on_activity_changed(self) -> None:
+        self._refresh_controls()
+        if self._closing and not self._busy():
+            QTimer.singleShot(0, self.close)
+
+    def _busy(self) -> bool:
+        return (
+            self.capture.busy or self.rd_view.busy or self._record_worker is not None
+            or self._plc_worker is not None
+        )
+
+    def closeEvent(self, event) -> None:
+        if self._busy():
+            event.ignore()
+            self._closing = True
+            self.capture.begin_close()
+            self.rd_view.begin_close()
+            if self._plc_worker is not None:
+                self._plc_worker.stop()
+            self._refresh_controls()
+            return
+        super().closeEvent(event)
+
+    def wait_for_io(self) -> None:
+        self.capture.wait_for_io()
+        self.rd_view.wait_for_io()
+        if self._record_worker is not None:
+            self._record_worker.wait()
+        if self._plc_worker is not None:
+            self._plc_worker.stop()
+            self._plc_worker.wait()

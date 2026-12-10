@@ -1,0 +1,43 @@
+{
+  "labjack": {
+    "connection_type": "ETHERNET",
+    "ip_address": "192.168.250.20",
+    "fallback_usb": true,
+    "hall_input_mode": "FIO",
+    "bemf_angle_reference": "ni_line_voltage",
+    "scan_rate_hz": 20000.0,
+    "capture_duration_s": 0.35,
+    "inter_channel_delay_us": 10.0,
+    "divider_ratio_abc": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "rc_filter_tau_us": 0.0,
+    "hall_threshold_v": 2.0
+  },
+  "omron_plc": {
+    "enabled": false,
+    "ip_address": "192.168.250.1",
+    "poll_interval_ms": 50,
+    "transport": "udp",
+    "port": 9600,
+    "local_port": 0,
+    "timeout_seconds": 0.5,
+    "source_node": null,
+    "destination_node": null,
+    "real_word_order": "low_high",
+    "addresses": {
+      "plc_step_state": null,
+      "plc_actual_rpm": null,
+      "plc_iter_count": null,
+      "plc_error_code": null,
+      "pc_heartbeat": null,
+      "pc_scan_unlocked": null,
+      "pc_target_rpm": null,
+      "pc_drag_dir": null,
+      "pc_adjust_mech_deg": null,
+      "pc_measure_decision": null
+    }
+  }
+}
