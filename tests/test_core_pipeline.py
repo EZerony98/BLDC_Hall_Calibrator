@@ -24,6 +24,7 @@ from drivers.labjack_t7_driver import LabJackT7Driver
 from models.calibration import BemfAngleReference, MotorRecipe, WaveformFrame
 from services.acquisition_service import analyze_bidirectional_files, analyze_reading
 from services.clarke_park import wrap_deg
+from services.config_service import ENGINEER_PASSWORD_KEY, ConfigAndRecipeManager
 from services.recipe_fitter import fit_optimal_target_angle, load_current_test_file
 from services.waveform_io import load_waveform_file, save_waveform_npz, waveform_export_filename, write_waveform_npz
 from ui.main_window import MainCalibratorWindow
@@ -161,6 +162,36 @@ class AcquisitionTests(unittest.TestCase):
             self.assertEqual(load_waveform_file(old_path).serial_number, "")
 
 
+class ConfigurationTests(unittest.TestCase):
+    def test_windows_engineer_password_prefers_the_external_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project = root / "project"
+            shutil.copytree(PROJECT_ROOT / "config", project / "config")
+            local_app_data = root / "Local App Data"
+            password_file = local_app_data / "BLDC_Hall_Calibrator" / ".env"
+            config = ConfigAndRecipeManager(project)
+
+            with patch("services.config_service.sys", SimpleNamespace(platform="win32")), \
+                    patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data)}):
+                os.environ.pop(ENGINEER_PASSWORD_KEY, None)
+                self.assertEqual(config.engineer_password_file(), password_file)
+                self.assertEqual(config.engineer_password(), "")
+
+                legacy = os.urandom(16).hex()
+                (project / ".env").write_text(f"{ENGINEER_PASSWORD_KEY}={legacy}\n", encoding="utf-8")
+                self.assertEqual(config.engineer_password(), legacy)
+
+                inherited = os.urandom(16).hex()
+                os.environ[ENGINEER_PASSWORD_KEY] = inherited
+                self.assertEqual(config.engineer_password(), inherited)
+
+                external = "研发" + os.urandom(16).hex()
+                password_file.parent.mkdir(parents=True)
+                password_file.write_bytes(f"{ENGINEER_PASSWORD_KEY}={external}\r\n".encode("utf-8-sig"))
+                self.assertEqual(config.engineer_password(), external)
+
+
 class ApplicationTests(unittest.TestCase):
     def test_main_window_starts_with_no_frames_or_hardware_calls(self):
         app = QApplication.instance() or QApplication([])
@@ -194,9 +225,16 @@ class ApplicationTests(unittest.TestCase):
             password = os.urandom(16).hex()
             responses = [("", False), ("", True), (password, True)]
             try:
-                with patch.object(window.cfg_mgr, "engineer_password", return_value=password), \
+                passwords = ["", password, password, password]
+                with patch.object(window.cfg_mgr, "engineer_password", side_effect=passwords), \
                         patch("ui.main_window.QInputDialog.getText", side_effect=responses) as prompt, \
                         patch("ui.main_window.QMessageBox.warning") as warning:
+                    window.btn_mode_switch.click()
+                    self.assertIs(window.stack.currentWidget(), window.operator_tabs)
+                    self.assertIn("配置研发密码.bat", warning.call_args.args[2])
+                    prompt.assert_not_called()
+                    warning.reset_mock()
+
                     window.btn_mode_switch.click()
                     self.assertIs(window.stack.currentWidget(), window.operator_tabs)
                     warning.assert_not_called()

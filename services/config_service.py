@@ -3,11 +3,14 @@
 
 import json
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from models.calibration import MotorRecipe
+
+ENGINEER_PASSWORD_KEY = "BLDC_ENGINEER_PASSWORD"
 
 
 class ConfigAndRecipeManager:
@@ -31,15 +34,30 @@ class ConfigAndRecipeManager:
             plc = {**plc, **self._read_config("process")}
         return {**app, "labjack": devices["labjack"], "omron_plc": plc}
 
+    @staticmethod
+    def engineer_password_file() -> Path:
+        if sys.platform == "win32":
+            config_root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        elif sys.platform == "darwin":
+            config_root = Path.home() / "Library" / "Application Support"
+        else:
+            config_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        return config_root / "BLDC_Hall_Calibrator" / ".env"
+
     def engineer_password(self) -> str:
-        variable = "BLDC_ENGINEER_PASSWORD"
-        if variable in os.environ:
-            return os.environ[variable]
-        env_path = self.base_dir / ".env"
+        password = self._read_engineer_password(self.engineer_password_file())
+        if password:
+            return password
+        if ENGINEER_PASSWORD_KEY in os.environ:
+            return os.environ[ENGINEER_PASSWORD_KEY]
+        return self._read_engineer_password(self.base_dir / ".env")
+
+    @staticmethod
+    def _read_engineer_password(env_path: Path) -> str:
         if env_path.is_file():
             for line in env_path.read_text(encoding="utf-8-sig").splitlines():
                 key, separator, value = line.partition("=")
-                if separator and key.strip() == variable:
+                if separator and key.strip() == ENGINEER_PASSWORD_KEY:
                     value = value.strip()
                     if value.startswith('"'):
                         try:

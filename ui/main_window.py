@@ -278,14 +278,25 @@ class MainCalibratorWindow(QMainWindow):
             self.btn_mode_switch.setText("研发分析")
             return
         if not self._research_unlocked:
-            password = self.cfg_mgr.engineer_password()
+            try:
+                password = self.cfg_mgr.engineer_password()
+            except (OSError, UnicodeError):
+                QMessageBox.warning(self, "研发权限", "无法读取研发密码配置。请检查 .env 可读并以 UTF-8 保存。")
+                return
+            if not password:
+                QMessageBox.warning(
+                    self, "研发权限",
+                    "研发密码尚未配置。Windows 可双击「配置研发密码.bat」设置。\n"
+                    f"配置文件在 {self.cfg_mgr.engineer_password_file()}",
+                )
+                return
             entered, ok = QInputDialog.getText(
                 self, "研发权限", "请输入工程师密码", QLineEdit.EchoMode.Password,
             )
             if not ok:
                 return
-            if not password or entered != password:
-                QMessageBox.warning(self, "研发权限", "工程师密码不正确或尚未配置。")
+            if entered != password:
+                QMessageBox.warning(self, "研发权限", "工程师密码不正确。")
                 return
             self._research_unlocked = True
         self.stack.setCurrentWidget(self.rd_view)
