@@ -19,6 +19,7 @@ from ui.capture_view import CaptureView
 from ui.plc_controls import PlcControls
 from ui.production_view import ProductionOperatorView
 from ui.rd_view import RdEngineerWorkspace
+from ui.system_log import SystemLogDialog
 from ui.theme import ACQUISITION_QSS
 from workers.acquisition_worker import ManualRecordWorker
 
@@ -46,6 +47,7 @@ class MainCalibratorWindow(QMainWindow):
         self._station_start_pending = False
         self._plc_aux_pending = False
         self._plc_disconnecting = False
+        self._last_plc_log_state = ""
         self._confirmed_sn = ""
         self._pending_recipe = ""
         self._closing = False
@@ -61,6 +63,7 @@ class MainCalibratorWindow(QMainWindow):
         self.setStyleSheet(ACQUISITION_QSS)
         self.prod_view.setStyleSheet(INDUSTRIAL_DARK_QSS)
         self.rd_view.setStyleSheet(INDUSTRIAL_DARK_QSS)
+        self.system_log = SystemLogDialog(self)
         self._build_shell()
         self.capture.reading_ready.connect(self._on_reading)
         self.capture.activity_changed.connect(self._on_activity_changed)
@@ -70,6 +73,7 @@ class MainCalibratorWindow(QMainWindow):
         self.prod_view.btn_record.clicked.connect(self._record_current)
         self.live_record_button.clicked.connect(self._record_current)
         self._refresh_controls()
+        self.system_log.record("程序", "上位机已启动")
 
     def _build_shell(self) -> None:
         shell = QWidget()
@@ -103,15 +107,19 @@ class MainCalibratorWindow(QMainWindow):
 
         self.btn_plc = QPushButton("连接 PLC")
         self.btn_plc.clicked.connect(self._toggle_plc)
-        self.btn_plc.setVisible(bool(self.cfg_mgr.settings["omron_plc"].get("enabled", False)))
+        plc_enabled = bool(self.cfg_mgr.settings["omron_plc"].get("enabled", False))
+        self.btn_plc.setVisible(plc_enabled)
         row.addWidget(self.btn_plc)
+        self.btn_system_log = QPushButton("系统日志")
+        self.btn_system_log.clicked.connect(self.system_log.open_log)
+        row.addWidget(self.btn_system_log)
         self.btn_mode_switch = QPushButton("研发分析")
         self.btn_mode_switch.clicked.connect(self._toggle_research)
         row.addWidget(self.btn_mode_switch)
         column.addWidget(toolbar)
 
         self.plc_controls = PlcControls(self)
-        self.plc_controls.hide()
+        self.plc_controls.setVisible(plc_enabled)
         self.plc_controls.start_requested.connect(self._start_plc_test)
         self.plc_controls.stop_requested.connect(self._stop_plc_test)
         self.plc_controls.mode_requested.connect(self._request_plc_mode)
@@ -371,12 +379,20 @@ class MainCalibratorWindow(QMainWindow):
 
     @Slot()
     def _toggle_plc(self) -> None:
+        if self._closing or self._plc_disconnecting:
+            self._reject_plc("PLC 连接操作", "正在关闭 PLC 会话")
+            return
         if self._plc_worker is not None:
             self._plc_disconnecting = True
+            self._on_plc_message("已请求断开 PLC，正在释放通讯")
             self._plc_worker.stop()
             self._refresh_controls()
             return
-        if not self.cfg_mgr.settings["omron_plc"].get("enabled") or self.capture.busy or self._record_worker:
+        if not self.cfg_mgr.settings["omron_plc"].get("enabled"):
+            self._reject_plc("连接 PLC", "PLC 功能未启用")
+            return
+        if self.capture.busy or self._record_worker is not None:
+            self._reject_plc("连接 PLC", "请先结束实时采集和记录保存")
             return
         from workers.station_controller import StationCoordinatorWorker
 
@@ -386,11 +402,13 @@ class MainCalibratorWindow(QMainWindow):
         worker.start_request_handled.connect(self._on_station_start_handled)
         worker.reading_ready.connect(self._on_station_reading)
         worker.cycle_finished.connect(self._on_station_cycle_finished)
-        worker.message_ready.connect(self.status.setText)
+        worker.message_ready.connect(self._on_plc_message)
+        worker.traffic_logged.connect(self.system_log.record)
         worker.finished.connect(self._on_plc_finished)
-        self.plc_controls.show()
         self.operator_tabs.setCurrentWidget(self.prod_view)
         self.btn_plc.setText("断开 PLC")
+        settings = self.cfg_mgr.settings["omron_plc"]
+        self._on_plc_message(f"正在连接 PLC · {settings.get('ip_address', '地址未配置')}:{settings.get('port', '端口未配置')}")
         worker.start()
         self._refresh_controls()
 
@@ -400,27 +418,50 @@ class MainCalibratorWindow(QMainWindow):
             and not self._station_busy and not self._plc_disconnecting
         )
 
-    def _can_start_plc(self) -> bool:
-        return (
-            self._plc_worker is not None and not self._closing and not self._plc_disconnecting
-            and not self._station_busy and not self._station_start_pending
-            and not self._plc_aux_pending and self._record_worker is None
-            and not self.capture.busy and self._plc_snapshot.can_start
-            and bool(self._confirmed_sn) and self.sn_edit.text().strip() == self._confirmed_sn
-        )
+    def _plc_connection_block(self) -> str:
+        if self._closing or self._plc_disconnecting:
+            return "正在关闭 PLC 会话"
+        if self._plc_worker is None or not self._plc_snapshot.connected:
+            return "请先连接 PLC"
+        return ""
+
+    def _plc_start_block(self) -> str:
+        reason = self._plc_connection_block()
+        if reason:
+            return reason
+        if self._station_busy or self._station_start_pending or self._plc_aux_pending:
+            return "已有测试或动作正在处理"
+        if not self._confirmed_sn or self.sn_edit.text().strip() != self._confirmed_sn:
+            return "请先确认当前 SN"
+        if self.capture.busy or self._record_worker is not None:
+            return "请先结束实时采集和记录保存"
+        return self._plc_snapshot.auto_start_block_reason
+
+    @Slot(str)
+    def _on_plc_message(self, message: str) -> None:
+        self.status.setText(message)
+        self.system_log.record("程序", message)
+
+    def _reject_plc(self, command: str, reason: str) -> None:
+        self._on_plc_message(f"{command}未下发 · {reason}")
 
     @Slot()
     def _start_plc_test(self) -> None:
-        if not self._can_start_plc():
+        reason = self._plc_start_block()
+        if reason:
+            self._reject_plc("开始自动测试", reason)
             return
-        if self._plc_worker.request_start(self.active_recipe, self._confirmed_sn):
-            self._latest_reading = None
-            self.prod_view.clear_measurement(f"SN {self._confirmed_sn} · 等待 PLC 启动确认")
-            self.stack.setCurrentWidget(self.operator_tabs)
-            self.operator_tabs.setCurrentWidget(self.prod_view)
-            self.btn_mode_switch.setText("研发分析")
-            self._station_start_pending = True
-            self._refresh_controls()
+        if not self._plc_worker.request_start(self.active_recipe, self._confirmed_sn):
+            self._reject_plc("开始自动测试", "已有指令等待下发")
+            return
+        self._latest_reading = None
+        self.prod_view.clear_measurement(f"SN {self._confirmed_sn} · 等待 PLC 启动确认")
+        self.stack.setCurrentWidget(self.operator_tabs)
+        self.operator_tabs.setCurrentWidget(self.prod_view)
+        self.btn_mode_switch.setText("研发分析")
+        self._station_start_pending = True
+        self._on_plc_message(f"开始自动测试已排队 · SN {self._confirmed_sn}")
+        self._refresh_controls()
 
     @Slot()
     def _on_station_start_handled(self) -> None:
@@ -429,20 +470,51 @@ class MainCalibratorWindow(QMainWindow):
 
     @Slot()
     def _stop_plc_test(self) -> None:
-        if self._plc_worker is not None and self._plc_snapshot.connected:
-            self._plc_worker.request_auto_stop()
+        reason = self._plc_connection_block()
+        if not reason and not (
+            self._station_busy or self._station_start_pending
+            or self._plc_snapshot.auto_running or self._plc_snapshot.auto_stop_req == 1
+        ):
+            reason = "当前没有自动循环需要停止"
+        if reason:
+            self._reject_plc("停止自动测试", reason)
+            return
+        self._plc_worker.request_auto_stop()
+        self._on_plc_message("停止自动测试已请求 · 等待 PLC 停止反馈")
 
     @Slot(object)
     def _request_plc_mode(self, mode: PlcMode) -> None:
-        if self._plc_worker is not None:
-            self._plc_aux_pending = self._plc_worker.request_mode(mode) or self._plc_aux_pending
-            self._refresh_controls()
+        command = self.plc_controls.mode_buttons[mode].text()
+        reason = self._plc_connection_block() or self._plc_snapshot.mode_switch_block_reason(mode)
+        if not reason and (self._station_busy or self._station_start_pending or self._plc_aux_pending):
+            reason = "已有测试或动作正在处理"
+        if reason:
+            self._reject_plc(command, reason)
+            return
+        if not self._plc_worker.request_mode(mode):
+            self._reject_plc(command, "已有指令等待下发")
+            return
+        self._plc_aux_pending = True
+        self._on_plc_message(f"{command}已排队")
+        self._refresh_controls()
 
     @Slot(object, int)
     def _request_plc_manual(self, action: ManualAction, command: int) -> None:
-        if self._plc_worker is not None:
-            self._plc_aux_pending = self._plc_worker.request_manual(action, command, self.active_recipe) or self._plc_aux_pending
-            self._refresh_controls()
+        name = self.plc_controls.manual_buttons[action, command].text()
+        reason = self._plc_connection_block() or self._plc_snapshot.manual_block_reason(action, command)
+        if not reason and (self._station_busy or self._station_start_pending):
+            reason = "自动测试正在处理"
+        if not reason and self._plc_aux_pending and (action, command) != (ManualAction.DRAG, 2):
+            reason = "上一条动作正在等待反馈"
+        if reason:
+            self._reject_plc(name, reason)
+            return
+        if not self._plc_worker.request_manual(action, command, self.active_recipe):
+            self._reject_plc(name, "已有指令等待下发")
+            return
+        self._plc_aux_pending = True
+        self._on_plc_message(f"{name}已排队")
+        self._refresh_controls()
 
     @Slot(object, bool, bool)
     def _on_station_state(self, snapshot: PlcSnapshot, busy: bool, auxiliary_pending: bool) -> None:
@@ -453,7 +525,25 @@ class MainCalibratorWindow(QMainWindow):
         if self.prod_view.automatic != automatic:
             self.prod_view.set_automatic(automatic)
         self.prod_view.on_plc_snapshot(snapshot)
+        self._log_plc_snapshot(snapshot)
         self._refresh_controls()
+
+    def _log_plc_snapshot(self, snap: PlcSnapshot) -> None:
+        state = "未连接"
+        if snap.connected:
+            state = (
+                f"{snap.mode_name} · 步序 D3513={snap.step_state} · 状态字 D3527=0x{snap.status_word:04X}"
+                f" · 启动 {snap.auto_start_seq}/{snap.auto_start_ack_seq}"
+                f" · 测角请求/结果/确认 {snap.measure_req_seq}/{snap.measure_result_seq}/{snap.measure_ack_seq}"
+                f" · 停止 D3512={snap.auto_stop_req} · 调角次数 {snap.iter_count}"
+            )
+            if snap.manual_cmd_seq is not None:
+                state += f" · 手动请求/确认/执行状态 {snap.manual_cmd_seq}/{snap.manual_ack_seq}/{snap.manual_cmd_status}"
+            if snap.faulted:
+                state += f" · 故障码 {snap.error_code}" if snap.error_code else " · PLC 工装故障"
+        if state != self._last_plc_log_state:
+            self._last_plc_log_state = state
+            self.system_log.record("PLC 状态", state)
 
     @Slot(object, list)
     def _on_station_reading(self, reading, iterations) -> None:
@@ -475,9 +565,10 @@ class MainCalibratorWindow(QMainWindow):
         self._station_start_pending = False
         self._plc_aux_pending = False
         self._plc_disconnecting = False
-        self.plc_controls.hide()
         self.prod_view.set_automatic(False)
         self.btn_plc.setText("连接 PLC")
+        self._on_plc_message("PLC 已断开")
+        self._log_plc_snapshot(self._plc_snapshot)
         self._on_activity_changed()
 
     def _refresh_controls(self) -> None:
@@ -497,17 +588,7 @@ class MainCalibratorWindow(QMainWindow):
         )
         self.rd_view.btn_single.setEnabled(can_research_capture)
         self.rd_view.btn_bidir.setEnabled(can_research_capture)
-        self.btn_plc.setEnabled(
-            not self._closing and not self._plc_disconnecting and (
-                self._plc_worker is not None or (not self.capture.busy and self._record_worker is None)
-            )
-        )
-        if self._plc_worker is not None:
-            self.plc_controls.update_state(
-                self._plc_snapshot, live=not self._plc_disconnecting and not self._closing,
-                busy=self._station_busy or self._station_start_pending,
-                auxiliary_pending=self._plc_aux_pending, can_start=self._can_start_plc(),
-            )
+        self.plc_controls.update_state(self._plc_snapshot, auxiliary_pending=self._plc_aux_pending)
 
     @Slot()
     def _on_activity_changed(self) -> None:

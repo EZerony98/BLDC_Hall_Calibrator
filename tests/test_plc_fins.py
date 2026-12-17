@@ -37,7 +37,7 @@ class FinsPlcDriverTests(unittest.TestCase):
     def test_reads_snapshot_and_writes_payload_before_sequence(self):
         self.memory.update({
             3502: 65535, 3510: 22, 3511: 22, 3513: 30, 3514: 37, 3515: 36,
-            3516: 2, 3520: 35, 3521: 1, 3527: PlcStatus.STABLE_SPEED | PlcStatus.AUTO_RUNNING,
+            3516: 2, 3520: 35, 3521: 2, 3527: PlcStatus.STABLE_SPEED | PlcStatus.AUTO_RUNNING,
         })
         self.memory[3526], self.memory[3525] = struct.unpack(">HH", struct.pack(">f", -1800.0))
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
@@ -65,7 +65,7 @@ class FinsPlcDriverTests(unittest.TestCase):
         self.memory[3527] = PlcStatus.ZERO_SPEED | PlcStatus.START_READY
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
             self._bind(socket_factory)
-            for code, mode in ((0, PlcMode.DISABLED), (1, PlcMode.AUTO), (2, PlcMode.MANUAL)):
+            for code, mode in ((0, PlcMode.DISABLED), (1, PlcMode.MANUAL), (2, PlcMode.AUTO)):
                 with self.subTest(code=code):
                     self.memory[3521] = code
                     snap = self.driver.read_snapshot()

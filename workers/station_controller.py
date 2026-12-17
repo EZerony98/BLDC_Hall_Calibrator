@@ -14,7 +14,7 @@ from drivers.base_device import DeviceConnectionError
 from drivers.labjack_t7_driver import LabJackT7Driver
 from drivers.plc_fins import FinsPlcDriver
 from models.acquisition import AcquisitionReading
-from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStatus, PlcStep
+from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStep
 from services.acquisition_service import analyze_reading
 from services.database import CalibrationDatabase
 from services.springback import SpringbackCompensator
@@ -60,6 +60,7 @@ class StationCoordinatorWorker(QThread):
     reading_ready = Signal(object, list)
     cycle_finished = Signal(str, str, object, list)
     message_ready = Signal(str)
+    traffic_logged = Signal(str, str, bool)
     start_request_handled = Signal()
 
     ACK_TIMEOUT_S = 5.0
@@ -68,7 +69,7 @@ class StationCoordinatorWorker(QThread):
         super().__init__(parent)
         self.labjack_cfg = settings["labjack"]
         self.plc_cfg = settings["omron_plc"]
-        self.plc = FinsPlcDriver(self.plc_cfg)
+        self.plc = FinsPlcDriver(self.plc_cfg, trace=self.traffic_logged.emit)
         self._closing = Event()
         self._request_stop = Event()
         self._requests = Queue(maxsize=1)
@@ -157,12 +158,16 @@ class StationCoordinatorWorker(QThread):
             stopping = self._service_stop(snap)
             self.plc.send_heartbeat(snap.heartbeat)
             self._service_auxiliary(snap)
-            if not stopping and not self._closing.is_set():
-                if was_connected and request is not None:
+            accepting_commands = not stopping and not self._closing.is_set()
+            if request is not None:
+                if was_connected and accepting_commands:
                     try:
                         self._dispatch(snap, *request)
                     except (ValueError, OverflowError) as error:
-                        self._notice(str(error))
+                        self._notice(f"指令未下发 · {error}")
+                else:
+                    self._notice("待下发指令已取消 · PLC 正在重连、停止或退出")
+            if accepting_commands:
                 self._advance_cycle(snap, capture_pool)
             self.snapshot_ready.emit(
                 snap, bool(self._cycle or self._stopping or self._capture),
@@ -184,6 +189,8 @@ class StationCoordinatorWorker(QThread):
         self.snapshot_ready.emit(PlcSnapshot(), bool(self._capture or self._stopping), False)
         if request is not None and request[0] == "start":
             self.start_request_handled.emit()
+        if request is not None:
+            self._notice("待下发指令已取消 · PLC 通讯中断")
         self._notice(f"PLC 通讯中断 · {error}")
 
     def _service_stop(self, snap: PlcSnapshot) -> bool:
@@ -210,11 +217,13 @@ class StationCoordinatorWorker(QThread):
             self._manual_action(snap, *args)
 
     def _start_cycle(self, snap: PlcSnapshot, recipe: MotorRecipe, serial: str) -> None:
-        if (
-            not serial.strip() or not snap.can_start or self._cycle or self._capture
-            or self._mode_pending or self._manual_pending
-        ):
-            self._notice("PLC 自动测试未就绪，请确认 SN、实际模式和设备状态")
+        reason = snap.auto_start_block_reason
+        if not serial.strip():
+            reason = "请先确认 SN"
+        elif self._cycle or self._capture or self._mode_pending or self._manual_pending:
+            reason = "已有测试或动作正在处理"
+        if reason:
+            self._notice(f"开始自动测试未下发 · {reason}")
             return
         sequence = _next_sequence(snap.auto_start_seq, snap.auto_start_ack_seq)
         cycle = _Cycle(
@@ -228,7 +237,7 @@ class StationCoordinatorWorker(QThread):
         except (ValueError, OverflowError):
             self._cycle = None
             raise
-        self._notice(f"SN {serial} 已发送自动启动，等待 PLC 确认")
+        self._notice(f"SN {serial} 已发送自动启动序号 {sequence}，等待 PLC 确认")
 
     def _advance_cycle(self, snap: PlcSnapshot, capture_pool: ThreadPoolExecutor) -> None:
         if self._cycle is None:
@@ -244,7 +253,7 @@ class StationCoordinatorWorker(QThread):
                     self._abort_cycle("PLC 未确认自动启动")
                 return
             cycle.started = True
-            self._notice(f"PLC 已确认启动 SN {cycle.serial}")
+            self._notice(f"PLC 已确认启动序号 {cycle.start_seq} · SN {cycle.serial}")
 
         cycle.ran = cycle.ran or snap.auto_running or snap.step_state not in (PlcStep.IDLE, PlcStep.COMPLETE)
         if cycle.sent is not None:
@@ -309,7 +318,7 @@ class StationCoordinatorWorker(QThread):
             return
         self.plc.send_decision(snap.measure_req_seq, decision.code, decision.adjust_mech_deg)
         cycle.sent = _SentResult(snap.measure_req_seq, decision, time.monotonic() + self.ACK_TIMEOUT_S)
-        self._notice(f"测角结果 {snap.measure_req_seq} 已提交，等待 PLC 确认")
+        self._notice(f"测角结果 {snap.measure_req_seq} 已提交 · 判定 {decision.code.name} · 等待 PLC 确认")
 
     def _check_result_ack(self, snap: PlcSnapshot, cycle: _Cycle) -> None:
         sent = cycle.sent
@@ -357,23 +366,24 @@ class StationCoordinatorWorker(QThread):
             self._capture = None
 
     def _switch_mode(self, snap: PlcSnapshot, mode: PlcMode) -> None:
-        if snap.mode_request is None or not snap.idle or self._cycle or self._manual_pending or self._mode_pending:
-            self._notice("请在工位空闲且已配置模式切换点位时切换模式")
+        reason = snap.mode_switch_block_reason(mode)
+        if self._cycle or self._capture or self._manual_pending or self._mode_pending:
+            reason = "已有测试或动作正在处理"
+        if reason:
+            self._notice(f"模式切换未下发 · {reason}")
             return
         self.plc.request_mode(mode)
         self._mode_pending = (mode, time.monotonic() + self.ACK_TIMEOUT_S)
         self._notice("已请求切换模式，等待 PLC 确认")
 
     def _manual_action(self, snap: PlcSnapshot, action: ManualAction, command: int, recipe: MotorRecipe) -> None:
-        stop_drag = action is ManualAction.DRAG and command == 2
-        if (
-            snap.mode != PlcMode.MANUAL or snap.manual_cmd_seq is None or self._mode_pending
-            or (not stop_drag and (self._manual_pending or snap.faulted))
-        ):
-            self._notice("PLC 手动动作未就绪，请核对实际模式和手动点位")
-            return
-        if action.needs_zero_speed(command) and not (snap.status_word & PlcStatus.ZERO_SPEED):
-            self._notice("请等待 PLC 确认轴零速")
+        reason = snap.manual_block_reason(action, command)
+        if self._cycle or self._capture or self._mode_pending:
+            reason = "已有测试或模式切换正在处理"
+        elif self._manual_pending and (action, command) != (ManualAction.DRAG, 2):
+            reason = "上一条手动动作正在等待反馈"
+        if reason:
+            self._notice(f"手动动作未下发 · {reason}")
             return
         sequence = _next_sequence(snap.manual_cmd_seq, snap.manual_ack_seq)
         self.plc.send_manual(action, command, sequence, recipe)
@@ -387,14 +397,14 @@ class StationCoordinatorWorker(QThread):
             if snap.mode == mode or now >= deadline:
                 self.plc.request_mode(PlcMode.DISABLED)
                 self._mode_pending = None
-                self._notice("PLC 已确认模式切换" if snap.mode == mode else "PLC 未确认模式切换")
+                self._notice(f"PLC 已切换至{snap.mode_name}模式" if snap.mode == mode else "PLC 未确认模式切换")
         if self._manual_pending:
             sequence, deadline = self._manual_pending
             status = snap.manual_cmd_status if snap.manual_ack_seq == sequence else 0
             if status in (2, 3) or (status != 1 and now >= deadline):
                 self._manual_pending = None
                 messages = {2: "PLC 手动动作完成", 3: f"PLC 手动动作拒绝 · {self._fault_text(snap)}"}
-                self._notice(messages.get(status, "PLC 未确认手动动作"))
+                self._notice(f"手动序号 {sequence} · {messages.get(status, 'PLC 未确认手动动作')}")
 
     @staticmethod
     def _fault_text(snap: PlcSnapshot) -> str:

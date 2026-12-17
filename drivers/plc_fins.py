@@ -6,7 +6,7 @@ import socket
 import struct
 from dataclasses import dataclass
 from ipaddress import AddressValueError, IPv4Address
-from typing import Dict, Optional, Union
+from typing import Callable, Dict, Optional, Union
 
 from drivers.base_device import BaseDevice, DeviceConnectionError
 from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStatus
@@ -31,7 +31,7 @@ class FinsPlcDriver(BaseDevice):
     MEMORY_WRITE = b"\x01\x02"
     LAST_DM_WORD = 15999
     DM_ADDRESS = re.compile(r"%?D([0-9]+)(?:\s*[-–—]\s*%?D?([0-9]+))?", re.IGNORECASE)
-    MODE_FEEDBACK = {0: PlcMode.DISABLED, 1: PlcMode.AUTO, 2: PlcMode.MANUAL}
+    MODE_FEEDBACK = {0: PlcMode.DISABLED, 1: PlcMode.MANUAL, 2: PlcMode.AUTO}
     POINT_TYPES = {
         "plc_step_state": "int",
         "plc_actual_rpm": "real",
@@ -81,8 +81,9 @@ class FinsPlcDriver(BaseDevice):
         "pc_mode_request": "mode_request",
     }
 
-    def __init__(self, config: dict):
+    def __init__(self, config: dict, trace: Optional[Callable[[str, str, bool], None]] = None):
         self.config = config
+        self._trace = trace
         self._socket: Optional[socket.socket] = None
         self._connected = False
         self._service_id = 0
@@ -153,7 +154,7 @@ class FinsPlcDriver(BaseDevice):
         return PlcSnapshot(connected=True, mode_label=f"NX1P2 ({self.ip})", **values)
 
     def send_heartbeat(self, previous: int) -> None:
-        self._write_values({"pc_heartbeat": (previous + 1) & 0xFFFF})
+        self._write_values({"pc_heartbeat": (previous + 1) & 0xFFFF}, routine=True)
 
     def start_auto(self, sequence: int, recipe: MotorRecipe) -> None:
         self._write_recipe(recipe)
@@ -197,7 +198,7 @@ class FinsPlcDriver(BaseDevice):
             batch = [name for name in fields if self._points[name].word - start < 48]
             last = self._points[batch[-1]]
             count = last.word + last.word_count - start
-            data = self._exchange(self.MEMORY_READ, self._address(start, count), count * 2)
+            data = self._exchange(self.MEMORY_READ, self._address(start, count), count * 2, routine=True)
             for name in batch:
                 point = self._points[name]
                 index = (point.word - start) * 2
@@ -220,7 +221,7 @@ class FinsPlcDriver(BaseDevice):
             return self._ordered_real_bytes(struct.pack(">f", value))
         return int(value).to_bytes(2, "big", signed=point.kind == "int")
 
-    def _write_values(self, values: dict) -> None:
+    def _write_values(self, values: dict, *, routine: bool = False) -> None:
         if not self.is_connected:
             raise DeviceConnectionError("PLC FINS/UDP 未连接")
         writes = []
@@ -235,9 +236,9 @@ class FinsPlcDriver(BaseDevice):
             if word == start + len(data) // 2:
                 data += payload
             else:
-                self._exchange(self.MEMORY_WRITE, self._address(start, len(data) // 2) + data, 0)
+                self._exchange(self.MEMORY_WRITE, self._address(start, len(data) // 2) + data, 0, routine=routine)
                 start, data = word, payload
-        self._exchange(self.MEMORY_WRITE, self._address(start, len(data) // 2) + data, 0)
+        self._exchange(self.MEMORY_WRITE, self._address(start, len(data) // 2) + data, 0, routine=routine)
 
     @staticmethod
     def _address(word: int, count: int) -> bytes:
@@ -246,7 +247,7 @@ class FinsPlcDriver(BaseDevice):
     def _ordered_real_bytes(self, data: bytes) -> bytes:
         return data[2:] + data[:2] if self._low_word_first else data
 
-    def _exchange(self, command: bytes, payload: bytes, data_size: int) -> bytes:
+    def _exchange(self, command: bytes, payload: bytes, data_size: int, *, routine: bool = False) -> bytes:
         udp_socket = self._socket
         if udp_socket is None:
             raise DeviceConnectionError("PLC UDP 套接字未建立")
@@ -254,8 +255,17 @@ class FinsPlcDriver(BaseDevice):
         header = bytes(
             (0x80, 0, 2, 0, self._destination_node, 0, 0, self._source_node, 0, self._service_id)
         )
+        label = ""
+        if self._trace is not None:
+            _, address, _, count = struct.unpack(">BHBH", payload[:6])
+            words = f"D{address}" if count == 1 else f"D{address}–D{address + count - 1}"
+            operation = "读" if command == self.MEMORY_READ else "写"
+            label = f"FINS {command.hex().upper()} {operation} {words} · SID {self._service_id}"
         try:
             udp_socket.send(header + command + payload)
+            if self._trace is not None:
+                data = payload[6:]
+                self._trace("发送", f"{label} · {data.hex(' ', 2).upper()}" if data else label, routine)
             response = udp_socket.recv(4096)
             if len(response) < 14:
                 raise FinsProtocolError("PLC 返回的 FINS 帧过短")
@@ -270,14 +280,26 @@ class FinsPlcDriver(BaseDevice):
                 raise FinsProtocolError(f"PLC FINS 结束码 0x{end_code:04X}")
             if len(response) != 14 + data_size:
                 raise FinsProtocolError("PLC FINS 响应数据长度错误")
-            return response[14:]
+            data = response[14:]
+            if self._trace is not None:
+                receipt = f"{label} · 结束码 0000"
+                if data:
+                    receipt += f" · {data.hex(' ', 2).upper()}"
+                self._trace("接收", receipt, routine)
+            return data
         except socket.timeout as error:
+            if self._trace is not None:
+                self._trace("通讯错误", f"{label} · 等待响应超时", False)
             self.disconnect()
             raise DeviceConnectionError("PLC FINS/UDP 响应超时") from error
         except OSError as error:
+            if self._trace is not None:
+                self._trace("通讯错误", f"{label} · {error}", False)
             self.disconnect()
             raise DeviceConnectionError(f"PLC FINS/UDP 通讯失败（{error}）") from error
-        except FinsProtocolError:
+        except FinsProtocolError as error:
+            if self._trace is not None:
+                self._trace("接收错误", f"{label} · {error}", False)
             self.disconnect()
             raise
 

@@ -267,6 +267,10 @@ class PlcSnapshot:
     mode_request: Optional[int] = None
 
     @property
+    def mode_name(self) -> str:
+        return {PlcMode.DISABLED: "禁止", PlcMode.MANUAL: "手动", PlcMode.AUTO: "自动"}.get(self.mode, "未知模式")
+
+    @property
     def auto_running(self) -> bool:
         return bool(self.status_word & PlcStatus.AUTO_RUNNING)
 
@@ -281,12 +285,47 @@ class PlcSnapshot:
 
     @property
     def can_start(self) -> bool:
-        return (
-            self.connected and self.mode == PlcMode.AUTO and self.idle
-            and self.step_state in (PlcStep.IDLE, PlcStep.PREPARE)
-            and bool(self.status_word & PlcStatus.START_READY)
-            and not self.faulted and not self.auto_stop_req
-        )
+        return not self.auto_start_block_reason
+
+    @property
+    def auto_start_block_reason(self) -> str:
+        if not self.connected:
+            return "请先连接 PLC"
+        if self.mode != PlcMode.AUTO:
+            return f"PLC 当前处于{self.mode_name}模式，请选择自动模式"
+        if self.faulted:
+            return f"PLC 工装故障，故障码 {self.error_code}" if self.error_code else "PLC 处于故障步序"
+        if self.auto_stop_req:
+            return "D3512 停止请求尚未解除"
+        if not self.status_word & PlcStatus.START_READY:
+            return "PLC 未报告启动就绪（D3527 bit 0）"
+        if not self.status_word & PlcStatus.ZERO_SPEED:
+            return "PLC 未确认轴零速（D3527 bit 7）"
+        if not self.idle:
+            return "PLC 仍在反拖或运行自动循环（D3527 bit 12／13）"
+        if self.step_state not in (PlcStep.IDLE, PlcStep.PREPARE):
+            return f"PLC 步序 D3513={self.step_state}，等待步序 0 或 10"
+        return ""
+
+    def mode_switch_block_reason(self, mode: PlcMode) -> str:
+        if self.mode == mode:
+            return f"PLC 已处于{self.mode_name}模式"
+        if self.mode_request is None:
+            return "模式切换请求点位 pc_mode_request 未配置，可用设备实体按钮切换"
+        if not self.idle:
+            return "模式切换需等待工位空闲且 PLC 确认轴零速"
+        return ""
+
+    def manual_block_reason(self, action: ManualAction, command: int) -> str:
+        if self.manual_cmd_seq is None:
+            return "手动动作与确认的 6 个现场 DM 尚未配齐"
+        if self.mode != PlcMode.MANUAL:
+            return f"PLC 当前处于{self.mode_name}模式，请选择手动模式"
+        if action.needs_zero_speed(command) and not self.status_word & PlcStatus.ZERO_SPEED:
+            return "PLC 未确认轴零速（D3527 bit 7）"
+        if self.faulted and (action, command) != (ManualAction.DRAG, 2):
+            return f"PLC 工装故障，故障码 {self.error_code}" if self.error_code else "PLC 处于故障步序"
+        return ""
 
     @property
     def can_measure(self) -> bool:

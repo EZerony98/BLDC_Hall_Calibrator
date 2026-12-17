@@ -60,14 +60,11 @@ class PlcControls(QFrame):
                     lambda _checked=False, action=action, command=command: self.manual_requested.emit(action, command)
                 )
 
-    def update_state(
-        self, snap: PlcSnapshot, *, live: bool, busy: bool, auxiliary_pending: bool, can_start: bool,
-    ) -> None:
-        mode_name = {PlcMode.DISABLED: "禁止", PlcMode.MANUAL: "手动", PlcMode.AUTO: "自动"}
+    def update_state(self, snap: PlcSnapshot, *, auxiliary_pending: bool) -> None:
         if snap.connected:
             state = snap.status_word
             rpm = f"{snap.actual_rpm:+.0f}" if snap.actual_rpm else "0"
-            parts = [f"PLC {mode_name.get(snap.mode, '未知模式')}", f"{rpm} RPM"]
+            parts = [f"PLC {snap.mode_name}", f"{rpm} RPM"]
             if state & PlcStatus.START_READY:
                 parts.append("启动就绪")
             if state & PlcStatus.PART_PRESENT:
@@ -80,27 +77,16 @@ class PlcControls(QFrame):
             self.status.setText("PLC 未连接")
             self.status.setToolTip("")
 
-        commands_enabled = live and snap.connected
-        self.start_button.setEnabled(commands_enabled and can_start)
-        self.stop_button.setEnabled(
-            commands_enabled and (busy or snap.auto_running or snap.auto_stop_req == 1)
-        )
-        can_switch = commands_enabled and snap.idle and not busy and not auxiliary_pending
+        self.start_button.setToolTip(snap.auto_start_block_reason)
         for mode, button in self.mode_buttons.items():
-            button.setEnabled(can_switch and snap.mode_request is not None and snap.mode != mode)
-            button.setToolTip("请填写模式切换请求的现场 DM" if snap.mode_request is None else "")
+            button.setToolTip(snap.mode_switch_block_reason(mode) if snap.connected else "请先连接 PLC")
 
-        self.manual_panel.setVisible(snap.connected and snap.mode == PlcMode.MANUAL)
-        manual_mapped = snap.manual_cmd_seq is not None
-        self.manual_status.setText(
-            ("等待动作反馈" if auxiliary_pending else "手动机构") if manual_mapped else "手动点位待配置"
-        )
-        can_manual = commands_enabled and snap.mode == PlcMode.MANUAL and manual_mapped and not busy
-        stopped = bool(snap.status_word & PlcStatus.ZERO_SPEED)
-        for (action, command), button in self.manual_buttons.items():
-            stop_drag = action is ManualAction.DRAG and command == 2
-            interlocked = action.needs_zero_speed(command) and not stopped
-            button.setEnabled(can_manual and (stop_drag or (not interlocked and not auxiliary_pending and not snap.faulted)))
+        note = "手动机构"
+        if snap.connected and snap.manual_cmd_seq is None:
+            note = "手动点位待配置"
+        elif auxiliary_pending:
+            note = "等待动作反馈"
+        self.manual_status.setText(note)
 
     @staticmethod
     def _fixture_status(snap: PlcSnapshot) -> str:
