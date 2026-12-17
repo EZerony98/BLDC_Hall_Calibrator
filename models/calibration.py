@@ -2,7 +2,7 @@
 """全局核心数据模型定义"""
 
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum, IntFlag
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 
@@ -45,6 +45,11 @@ class MotorRecipe:
     approved_at: str = ""
     bemf_angle_reference: Optional[BemfAngleReference] = None
     bemf_imbalance_limit_pct: float = 3.5
+    plc_drag_direction: Optional[int] = None
+
+    @property
+    def drag_direction_command(self) -> int:
+        return self.calib_direction if self.plc_drag_direction is None else self.plc_drag_direction
 
     def to_dict(self) -> dict:
         return {
@@ -62,6 +67,7 @@ class MotorRecipe:
             "servo_target_rpm": self.servo_target_rpm,
             "rpm_stable_window": list(self.rpm_stable_window),
             "calib_direction": self.calib_direction,
+            "plc_drag_direction": self.plc_drag_direction,
             "target_angle_deg": round(self.target_angle_deg, 4),
             "pass_tolerance_deg": round(self.pass_tolerance_deg, 4),
             "max_adjust_iterations": self.max_adjust_iterations,
@@ -111,6 +117,7 @@ class MotorRecipe:
             approved_at=str(d.get("approved_at", "")),
             bemf_angle_reference=BemfAngleReference(bemf_reference) if bemf_reference is not None else None,
             bemf_imbalance_limit_pct=float(d.get("bemf_imbalance_limit_pct", 3.5)),
+            plc_drag_direction=d.get("plc_drag_direction"),
         )
 
 
@@ -136,7 +143,7 @@ class WaveformFrame:
 class DspResult:
     """抗占空比 Clarke-Park 核心解算与研发全维诊断结果"""
     # 生产主判据
-    direction: int                              # +1=CW, -1=CCW
+    direction: int                              # 反电势空间相位递增为 +1，递减为 -1
     rpm_mech: float                             # 实测机械转速 (RPM)
     elec_freq_hz: float                         # 电频率 (Hz)
     used_mech_cycles: int                       # 整机械周期数
@@ -191,13 +198,97 @@ class IterationStep:
     actual_moved_mech_deg: float = 0.0  # 下一轮复测验证的实际机械滑移角 (°)
 
 
-@dataclass
+class PlcMode(IntEnum):
+    DISABLED = 0
+    MANUAL = 1
+    AUTO = 2
+
+
+class PlcStep(IntEnum):
+    IDLE = 0
+    PREPARE = 10
+    ACCELERATING = 20
+    MEASURE = 30
+    ADJUSTING = 40
+    ADJUSTED = 50
+    COMPLETE = 90
+    FAULT = 99
+
+
+class PlcStatus(IntFlag):
+    START_READY = 1 << 0
+    PART_PRESENT = 1 << 1
+    MOTOR_CLAMPED = 1 << 2
+    MOTOR_RELEASED = 1 << 3
+    MAGNET_CLAMPED = 1 << 4
+    MAGNET_RELEASED = 1 << 5
+    SERVO_READY = 1 << 6
+    ZERO_SPEED = 1 << 7
+    STABLE_SPEED = 1 << 8
+    INDEX_REACHED = 1 << 9
+    PRESSURE_OK = 1 << 10
+    SAFETY_OK = 1 << 11
+    DRAG_RUNNING = 1 << 12
+    AUTO_RUNNING = 1 << 13
+
+
+class ManualAction(Enum):
+    DRAG = "pc_manual_drag_cmd"
+    MOTOR_CLAMP = "pc_manual_motor_clamp_cmd"
+    MAGNET_CLAMP = "pc_manual_magnet_clamp_cmd"
+
+    def needs_zero_speed(self, command: int) -> bool:
+        return self is ManualAction.MAGNET_CLAMP or (self is ManualAction.MOTOR_CLAMP and command == 2)
+
+
+@dataclass(frozen=True)
 class PlcSnapshot:
     """欧姆龙 NX1P2-9024DT 实时状态快照"""
     connected: bool = False
-    step_state: int = 0             # 0=待机,10=等扫码,20=加速,30=稳速可测,40=夹爪分度中,50=分度完,90=完成,99=报警
+    step_state: int = PlcStep.IDLE
     actual_rpm: float = 0.0
     iter_count: int = 0
-    error_code: int = 0
-    scan_unlocked: bool = False
+    error_code: Optional[int] = None
     mode_label: str = "NX1P2"
+    mode: int = PlcMode.DISABLED
+    status_word: PlcStatus = PlcStatus(0)
+    heartbeat: int = 0
+    auto_start_seq: int = 0
+    auto_start_ack_seq: int = 0
+    auto_stop_req: int = 0
+    measure_req_seq: int = 0
+    measure_result_seq: int = 0
+    measure_ack_seq: int = 0
+    manual_cmd_seq: Optional[int] = None
+    manual_ack_seq: Optional[int] = None
+    manual_cmd_status: Optional[int] = None
+    mode_request: Optional[int] = None
+
+    @property
+    def auto_running(self) -> bool:
+        return bool(self.status_word & PlcStatus.AUTO_RUNNING)
+
+    @property
+    def idle(self) -> bool:
+        active = PlcStatus.AUTO_RUNNING | PlcStatus.DRAG_RUNNING
+        return bool(self.status_word & PlcStatus.ZERO_SPEED) and not (self.status_word & active)
+
+    @property
+    def faulted(self) -> bool:
+        return bool(self.error_code) or self.step_state == PlcStep.FAULT
+
+    @property
+    def can_start(self) -> bool:
+        return (
+            self.connected and self.mode == PlcMode.AUTO and self.idle
+            and self.step_state in (PlcStep.IDLE, PlcStep.PREPARE)
+            and bool(self.status_word & PlcStatus.START_READY)
+            and not self.faulted and not self.auto_stop_req
+        )
+
+    @property
+    def can_measure(self) -> bool:
+        return (
+            self.connected and self.mode == PlcMode.AUTO and self.step_state == PlcStep.MEASURE
+            and bool(self.status_word & PlcStatus.STABLE_SPEED) and not self.faulted and not self.auto_stop_req
+        )

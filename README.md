@@ -1,6 +1,6 @@
 # BLDC 霍尔磁钢实测采集
 
-使用 LabJack T7/T7-Pro 读取反电势 U/V/W 和霍尔 A/B/C。当前配置使用手动反拖，上位机负责实测显示、测角和记录。欧姆龙 FINS/UDP 闭环可在完成现场联调后启用。
+使用 LabJack T7/T7-Pro 读取反电势 U/V/W 和霍尔 A/B/C。上位机支持手动反拖实测，也可通过欧姆龙 FINS/UDP 执行自动标定。
 
 ## 开始测量
 
@@ -42,9 +42,11 @@
 
 ## PLC 闭环
 
-闭环按「稳定反拖 → 采集测角 → 计算机械补偿 → PLC 分度 → 再测角」运行，达到配方公差或调整上限时结束。本阶段 omron_plc.enabled 为 false，手动实测直接从 T7 获取数据。
+在现场上电后长按设备复位键 2 秒。上位机点击「连接 PLC」，确认 SN，待 PLC 显示自动和启动就绪后，点击「开始自动测试」。PLC 用 D3511 确认 D3510 的启动序号，负责装夹、稳速和调角。上位机在步序 30 且收到新测角序号 D3514 时采集一帧 T7，先写机械补偿角及判定 D3517–D3519，最后写 D3515。PLC 用 D3520 确认接收。判定为调角时等待下一轮测角请求，判定为 PASS 或 NG 时等 PLC 回到待机后存档。
 
-后续联调时在 config/devices.json 核对 PLC 的 IP、FINS 源与目标节点、UDP 端口、REAL 字序和 DM 点表，并在 config/process.json 确认调角极性。启用配置后，界面提供「启用 PLC 闭环」入口。进入闭环后按已确认的 SN 取得对应配方，PLC 达到稳速状态后才触发测角。[欧姆龙联机说明](https://automation-knowledge-base.omron.eu/support/solutions/articles/103000352739-how-to-connect-nb-hmi-to-the-sysmac-nx1p-controller)
+「停止自动测试」置位 D3512，PLC 反馈轴零速且退出自动循环后解除。PLC 实际模式由 D3521 读取。在手动模式可以继续使用 T7 实时采集。上位机的模式切换、反拖启停和两组夹紧/松开按钮取决于 `config/devices.json` 的现场 DM 配置。点表中的手动动作、模式请求和故障码地址待填，现场可以通过 PLC 侧选择模式。
+
+FINS/UDP 默认使用 `192.168.250.1:9600`，节点号留空时从通讯所用 PC 和 PLC 的 IPv4 末段取值。如现场采用指定节点号，在设备配置里填入。`real_word_order` 沿用 `low_high`，现场可按 PLC REAL 字序修改。调角极性在 `config/process.json` 配置。反拖方向字用 1 表示 CW、−1 表示 CCW，`plc_drag_direction` 可指定与采集相序独立的 PLC 方向。[欧姆龙 FINS/UDP 手册](https://www.ia.omron.com/sysmac/data/pdf/w506-e1-31_nx_nx1p_nj.pdf#page=175)
 
 ## 启动与自检
 

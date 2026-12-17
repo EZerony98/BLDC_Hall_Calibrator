@@ -101,14 +101,18 @@ class CalibrationDatabase:
         barcode: str,
         recipe: MotorRecipe,
         init_park_deg: Optional[float],
-        final_res: DspResult,
+        final_res: Optional[DspResult],
         iterations: List[IterationStep],
         result_status: str,
         ng_reason: str = "",
         waveform_path: str = "",
         source_kind: str = "PLC",
+        iteration_count: Optional[int] = None,
     ) -> int:
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        has_angle = final_res is not None and final_res.angle_valid
+        duty = tuple(round(value, 2) for value in final_res.duty_cycles_pct) if final_res else (None,) * 3
+        spacing = tuple(round(value, 2) for value in final_res.inter_phase_deg) if final_res else (None,) * 3
         with self._session() as conn:
             cur = conn.execute(
                 """
@@ -124,17 +128,13 @@ class CalibrationDatabase:
                     recipe.model_code,
                     recipe.recipe_version,
                     round(init_park_deg, 4) if init_park_deg is not None else None,
-                    round(final_res.park_angle_deg, 4) if final_res.angle_valid else None,
+                    round(final_res.park_angle_deg, 4) if has_angle else None,
                     round(recipe.target_angle_deg, 4),
-                    round(final_res.delta_elec_deg, 4) if final_res.angle_valid else None,
-                    max(0, len(iterations) - 1),
-                    round(final_res.duty_cycles_pct[0], 2),
-                    round(final_res.duty_cycles_pct[1], 2),
-                    round(final_res.duty_cycles_pct[2], 2),
-                    round(final_res.inter_phase_deg[0], 2),
-                    round(final_res.inter_phase_deg[1], 2),
-                    round(final_res.inter_phase_deg[2], 2),
-                    round(final_res.rpm_mech, 1),
+                    round(final_res.delta_elec_deg, 4) if has_angle else None,
+                    max(0, len(iterations) - 1) if iteration_count is None else iteration_count,
+                    *duty,
+                    *spacing,
+                    round(final_res.rpm_mech, 1) if final_res else None,
                     result_status,
                     ng_reason,
                     waveform_path,

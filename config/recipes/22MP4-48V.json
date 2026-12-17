@@ -13,6 +13,7 @@
   "servo_target_rpm": 900.0,
   "rpm_stable_window": [720.0, 1080.0],
   "calib_direction": -1,
+  "plc_drag_direction": 1,
   "target_angle_deg": 1.80,
   "pass_tolerance_deg": 0.40,
   "max_adjust_iterations": 4,

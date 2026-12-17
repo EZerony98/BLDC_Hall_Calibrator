@@ -1,135 +1,405 @@
-"""真实 PLC 工位的轮询、测角和分度闭环。"""
+"""FINS 轮询和握手。T7 采集在独立任务中完成，期间保持 PLC 心跳。"""
 
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
-from threading import Event, Lock
+from queue import Empty, Full, Queue
+from threading import Event
+from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
+from drivers.base_device import DeviceConnectionError
 from drivers.labjack_t7_driver import LabJackT7Driver
 from drivers.plc_fins import FinsPlcDriver
-from models.calibration import MotorRecipe, PlcSnapshot
+from models.acquisition import AcquisitionReading
+from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStatus, PlcStep
 from services.acquisition_service import analyze_reading
 from services.database import CalibrationDatabase
 from services.springback import SpringbackCompensator
-from services.test_service import CalibrationService
+from services.test_service import CalibrationDecision, CalibrationService, MeasureDecision
+
+
+def _next_sequence(written: int, acknowledged: int) -> int:
+    sequence = written % 65535 + 1
+    return sequence % 65535 + 1 if sequence == acknowledged else sequence
+
+
+@dataclass
+class _SentResult:
+    seq: int
+    decision: CalibrationDecision
+    deadline: float
+
+
+@dataclass
+class _Cycle:
+    serial: str
+    start_seq: int
+    last_measure_seq: int
+    start_deadline: float
+    compensator: SpringbackCompensator
+    initial_angle: Optional[float] = None
+    started: bool = False
+    ran: bool = False
+    sent: Optional[_SentResult] = None
+    final: Optional[CalibrationDecision] = None
+
+
+@dataclass
+class _Capture:
+    cycle: _Cycle
+    snapshot: PlcSnapshot
+    future: Future
+    valid: bool = True
 
 
 class StationCoordinatorWorker(QThread):
-    snapshot_ready = Signal(object)
+    snapshot_ready = Signal(object, bool, bool)
     reading_ready = Signal(object, list)
     cycle_finished = Signal(str, str, object, list)
     message_ready = Signal(str)
+    start_request_handled = Signal()
 
-    def __init__(
-        self, base_dir: Path, settings: dict, recipe: MotorRecipe,
-        db: CalibrationDatabase, parent=None,
-    ) -> None:
+    ACK_TIMEOUT_S = 5.0
+
+    def __init__(self, base_dir: Path, settings: dict, db: CalibrationDatabase, parent=None) -> None:
         super().__init__(parent)
         self.labjack_cfg = settings["labjack"]
         self.plc_cfg = settings["omron_plc"]
         self.plc = FinsPlcDriver(self.plc_cfg)
-        self._job_lock = Lock()
-        self._stop = Event()
-        self._recipe = recipe
-        self._serial = ""
-        self._generation = 0
-        self._reading = None
+        self._closing = Event()
+        self._request_stop = Event()
+        self._requests = Queue(maxsize=1)
+        self._calibration = CalibrationService(base_dir, db)
         self._polarity = int(self.plc_cfg.get("adjust_dir_polarity", 1))
-        self._compensator = SpringbackCompensator(recipe, polarity=self._polarity)
-        self._calibration = CalibrationService(
-            base_dir, db, self._compensator, self._report_measurement, self.message_ready.emit
-        )
+        self._cycle: Optional[_Cycle] = None
+        self._capture: Optional[_Capture] = None
+        self._mode_pending = None
+        self._manual_pending = None
+        self._stopping = False
+        self._last = PlcSnapshot()
+        self._last_notice = ""
 
-    def set_job(self, recipe: MotorRecipe, serial: str) -> None:
-        with self._job_lock:
-            self._recipe, self._serial = recipe, serial
-            self._generation += 1
+    def request_start(self, recipe: MotorRecipe, serial: str) -> bool:
+        return self._enqueue("start", recipe, serial)
 
-    def _job(self):
-        with self._job_lock:
-            return self._recipe, self._serial, self._generation
+    def request_auto_stop(self) -> None:
+        self._request_stop.set()
+
+    def request_mode(self, mode: PlcMode) -> bool:
+        return self._enqueue("mode", mode)
+
+    def request_manual(self, action: ManualAction, command: int, recipe: MotorRecipe) -> bool:
+        return self._enqueue("manual", action, command, recipe)
 
     def stop(self) -> None:
-        self._stop.set()
+        self._closing.set()
 
-    def _report_measurement(self, _frame, _result, steps) -> None:
-        self.reading_ready.emit(self._reading, steps)
+    def _enqueue(self, action: str, *args) -> bool:
+        if self._closing.is_set():
+            return False
+        try:
+            self._requests.put_nowait((action, args))
+            return True
+        except Full:
+            return False
+
+    def _take_request(self):
+        try:
+            return self._requests.get_nowait()
+        except Empty:
+            return None
+
+    def _notice(self, message: str) -> None:
+        if message != self._last_notice:
+            self._last_notice = message
+            self.message_ready.emit(message)
 
     def run(self) -> None:
         if not self.plc_cfg.get("enabled", False):
             return
-
-        handled_iteration = None
-        active_generation = -1
-        wait_for_start = True
-        initial_angle = None
-        while not self._stop.is_set():
-            recipe, sn, generation = self._job()
-            if generation != active_generation:
-                self._compensator.reset(recipe, polarity=self._polarity)
-                active_generation = generation
-                handled_iteration = None
-                initial_angle = None
-                wait_for_start = True
-
+        interval = max(0.02, self.plc_cfg.get("poll_interval_ms", 50) / 1000.0)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="plc-t7") as capture_pool:
             try:
-                snap = self.plc.read_snapshot()
-                self.snapshot_ready.emit(snap)
-                if self._stop.is_set() or self._job()[2] != generation:
-                    continue
-                self.plc.send_heartbeat_and_recipe(bool(sn), recipe)
-                if snap.step_state in (0, 10, 20):
-                    wait_for_start = False
-                should_measure = (
-                    sn and snap.scan_unlocked and not wait_for_start and snap.step_state == 30
-                    and snap.iter_count != handled_iteration
-                )
-                if should_measure:
-                    handled_iteration = snap.iter_count
-                    daq = LabJackT7Driver(self.labjack_cfg)
+                while not self._closing.is_set():
                     try:
-                        daq.start_stream(recipe)
-                        frame = daq.read_frame()
-                    finally:
-                        daq.disconnect()
-                    if self._stop.is_set() or self._job()[2] != generation:
-                        continue
-                    frame.serial_number = sn
-                    self._reading = analyze_reading(frame, recipe, self.labjack_cfg, details=True)
-                    res = self._reading.result
-                    if res is None:
-                        self._report_measurement(frame, None, list(self._compensator.history))
-                        self.plc.send_decision(3, 0.0)
-                        self.set_job(recipe, "")
-                        self.message_ready.emit(self._reading.analysis_note)
-                        self.cycle_finished.emit("NG", self._reading.analysis_note, None, [])
-                        continue
-                    if initial_angle is None and res.angle_valid:
-                        initial_angle = res.park_angle_deg
+                        self._poll(capture_pool)
+                    except DeviceConnectionError as error:
+                        self._connection_lost(error)
+                        if self._closing.wait(0.3):
+                            break
+                    self._closing.wait(interval)
+            finally:
+                try:
+                    if self.plc.is_connected and (self._cycle or self._last.auto_running or self._stopping):
+                        self.plc.stop_auto(True)
+                except DeviceConnectionError as error:
+                    self._notice(str(error))
+                finally:
+                    self.plc.disconnect()
 
-                    def send_if_current(decision_code, mechanical_angle):
-                        if self._stop.is_set() or self._job()[2] != generation:
-                            raise RuntimeError("工位已停止或 SN 已变更")
-                        self.plc.send_decision(decision_code, mechanical_angle)
+    def _poll(self, capture_pool: ThreadPoolExecutor) -> None:
+        was_connected = self.plc.is_connected
+        snap = self.plc.read_snapshot()
+        self._last = snap
+        request = self._take_request()
+        try:
+            if not was_connected:
+                # 连接时从 PLC 读取已写序号及确认序号，不重放排队中的动作。
+                if snap.mode_request:
+                    self.plc.request_mode(PlcMode.DISABLED)
+                self._notice("PLC 已连接 · 按实际模式操作")
+            if self._request_stop.is_set():
+                self._request_stop.clear()
+                self._stopping = True
+            stopping = self._service_stop(snap)
+            self.plc.send_heartbeat(snap.heartbeat)
+            self._service_auxiliary(snap)
+            if not stopping and not self._closing.is_set():
+                if was_connected and request is not None:
+                    try:
+                        self._dispatch(snap, *request)
+                    except (ValueError, OverflowError) as error:
+                        self._notice(str(error))
+                self._advance_cycle(snap, capture_pool)
+            self.snapshot_ready.emit(
+                snap, bool(self._cycle or self._stopping or self._capture),
+                bool(self._manual_pending or self._mode_pending),
+            )
+        finally:
+            if request is not None and request[0] == "start":
+                self.start_request_handled.emit()
 
-                    completed = self._calibration.evaluate_iteration(
-                        snap, frame, res, recipe, sn, initial_angle, send_if_current,
-                    )
-                    if completed is not None:
-                        status, message, steps = completed
-                        self.set_job(recipe, "")
-                        self.cycle_finished.emit(status, message, res, steps)
-            except Exception as error:
-                if not self.plc.is_connected:
-                    self.snapshot_ready.emit(PlcSnapshot())
-                self.message_ready.emit(str(error))
-                self._stop.wait(0.25)
-            self._stop.wait(0.06)
-
-        if self.plc.is_connected:
-            try:
-                recipe, _, _ = self._job()
-                self.plc.send_heartbeat_and_recipe(False, recipe)
-            except Exception as error:
-                self.message_ready.emit(str(error))
+    def _connection_lost(self, error: DeviceConnectionError) -> None:
         self.plc.disconnect()
+        self._cancel_capture()
+        if self._cycle is not None:
+            self._stopping = True
+        self._cycle = None
+        self._manual_pending = None
+        self._mode_pending = None
+        request = self._take_request()
+        self.snapshot_ready.emit(PlcSnapshot(), bool(self._capture or self._stopping), False)
+        if request is not None and request[0] == "start":
+            self.start_request_handled.emit()
+        self._notice(f"PLC 通讯中断 · {error}")
+
+    def _service_stop(self, snap: PlcSnapshot) -> bool:
+        if not (self._stopping or snap.auto_stop_req):
+            return False
+        self._stopping = True
+        self._cycle = None
+        self._cancel_capture()
+        if not snap.auto_stop_req:
+            self.plc.stop_auto(True)
+            self._notice("已请求停止自动测试，等待 PLC 确认零速")
+        elif snap.idle:
+            self.plc.stop_auto(False)
+            self._stopping = False
+            self._notice("PLC 已零速且退出循环，自动停止请求已解除")
+        return True
+
+    def _dispatch(self, snap: PlcSnapshot, action: str, args: tuple) -> None:
+        if action == "start":
+            self._start_cycle(snap, *args)
+        elif action == "mode":
+            self._switch_mode(snap, *args)
+        else:
+            self._manual_action(snap, *args)
+
+    def _start_cycle(self, snap: PlcSnapshot, recipe: MotorRecipe, serial: str) -> None:
+        if (
+            not serial.strip() or not snap.can_start or self._cycle or self._capture
+            or self._mode_pending or self._manual_pending
+        ):
+            self._notice("PLC 自动测试未就绪，请确认 SN、实际模式和设备状态")
+            return
+        sequence = _next_sequence(snap.auto_start_seq, snap.auto_start_ack_seq)
+        cycle = _Cycle(
+            serial, sequence, snap.measure_req_seq, time.monotonic() + self.ACK_TIMEOUT_S,
+            SpringbackCompensator(recipe, polarity=self._polarity),
+        )
+        # 先记下待确认的请求。若写入响应丢失，重连按中止处理。
+        self._cycle = cycle
+        try:
+            self.plc.start_auto(sequence, recipe)
+        except (ValueError, OverflowError):
+            self._cycle = None
+            raise
+        self._notice(f"SN {serial} 已发送自动启动，等待 PLC 确认")
+
+    def _advance_cycle(self, snap: PlcSnapshot, capture_pool: ThreadPoolExecutor) -> None:
+        if self._cycle is None:
+            self._cancel_capture()
+            return
+        cycle = self._cycle
+        if snap.faulted or snap.mode != PlcMode.AUTO:
+            self._abort_cycle(f"自动测试中止 · {self._fault_text(snap)}")
+            return
+        if not cycle.started:
+            if snap.auto_start_ack_seq != cycle.start_seq:
+                if time.monotonic() >= cycle.start_deadline:
+                    self._abort_cycle("PLC 未确认自动启动")
+                return
+            cycle.started = True
+            self._notice(f"PLC 已确认启动 SN {cycle.serial}")
+
+        cycle.ran = cycle.ran or snap.auto_running or snap.step_state not in (PlcStep.IDLE, PlcStep.COMPLETE)
+        if cycle.sent is not None:
+            self._check_result_ack(snap, cycle)
+            if cycle.sent is not None or self._cycle is None:
+                return
+        if cycle.final is not None:
+            if snap.idle and snap.step_state in (PlcStep.IDLE, PlcStep.COMPLETE):
+                self._finish_cycle(cycle)
+            return
+        if snap.idle and snap.step_state in (PlcStep.IDLE, PlcStep.COMPLETE):
+            if cycle.ran or time.monotonic() >= cycle.start_deadline:
+                self._abort_cycle("PLC 已退出自动循环，未收到有效的终检确认", stop=False)
+            return
+
+        if self._capture is not None:
+            self._collect_capture(snap)
+            return
+        sequence = snap.measure_req_seq
+        if snap.can_measure and sequence not in (cycle.last_measure_seq, snap.measure_ack_seq, snap.measure_result_seq):
+            cycle.last_measure_seq = sequence
+            self._capture = _Capture(cycle, snap, capture_pool.submit(self._read_t7, cycle))
+            self._notice(f"测角请求 {sequence} · 正在采集 T7 波形")
+
+    def _read_t7(self, cycle: _Cycle) -> AcquisitionReading:
+        daq = LabJackT7Driver(self.labjack_cfg)
+        recipe = cycle.compensator.recipe
+        try:
+            daq.start_stream(recipe)
+            frame = daq.read_frame()
+        finally:
+            daq.disconnect()
+        frame.serial_number = cycle.serial
+        return analyze_reading(frame, recipe, self.labjack_cfg, details=True)
+
+    def _collect_capture(self, snap: PlcSnapshot) -> None:
+        capture = self._capture
+        if (
+            capture.cycle is not self._cycle or not snap.can_measure
+            or snap.measure_req_seq != capture.snapshot.measure_req_seq
+            or snap.iter_count != capture.snapshot.iter_count
+            or snap.measure_ack_seq == capture.snapshot.measure_req_seq
+        ):
+            capture.valid = False
+        if not capture.future.done():
+            return
+        self._capture = None
+        if not capture.valid or self._closing.is_set() or self._request_stop.is_set():
+            self._notice("本轮测角请求已失效，等待 PLC 发出新请求")
+            return
+        reading = None
+        error_message = ""
+        try:
+            reading = capture.future.result()
+        except Exception as error:
+            error_message = f"T7 采集失败 · {error}"
+        cycle = capture.cycle
+        decision = self._calibration.evaluate_iteration(
+            snap, reading, cycle.compensator, cycle.initial_angle, error_message,
+        )
+        if self._closing.is_set() or self._request_stop.is_set():
+            return
+        self.plc.send_decision(snap.measure_req_seq, decision.code, decision.adjust_mech_deg)
+        cycle.sent = _SentResult(snap.measure_req_seq, decision, time.monotonic() + self.ACK_TIMEOUT_S)
+        self._notice(f"测角结果 {snap.measure_req_seq} 已提交，等待 PLC 确认")
+
+    def _check_result_ack(self, snap: PlcSnapshot, cycle: _Cycle) -> None:
+        sent = cycle.sent
+        if snap.measure_ack_seq == sent.seq:
+            decision = sent.decision
+            cycle.sent = None
+            cycle.compensator = decision.compensator
+            cycle.initial_angle = decision.initial_angle
+            if decision.reading is not None:
+                self.reading_ready.emit(decision.reading, list(decision.compensator.history))
+            if decision.code == MeasureDecision.ADJUST:
+                self._notice(decision.message)
+            else:
+                cycle.final = decision
+                self._notice(f"PLC 已确认 {decision.code.name}，等待设备回到待机")
+        elif snap.measure_req_seq != sent.seq or snap.step_state in (PlcStep.PREPARE, PlcStep.ACCELERATING):
+            cycle.sent = None
+            self._notice("PLC 已撤销上一轮测角请求，等待新请求")
+        elif time.monotonic() >= sent.deadline:
+            self._abort_cycle("PLC 未确认测角结果，已请求中止本轮")
+
+    def _finish_cycle(self, cycle: _Cycle) -> None:
+        self._cycle = None
+        decision = cycle.final
+        try:
+            self._calibration.record_cycle(cycle.serial, decision)
+        except Exception as error:
+            self._notice(f"PLC 已结束 · SN {cycle.serial} 记录保存失败 · {error}")
+            return
+        self.cycle_finished.emit(decision.code.name, decision.message, decision.result,
+                                 list(decision.compensator.history))
+        self._notice(f"SN {cycle.serial} · {decision.code.name} · {decision.message}")
+
+    def _abort_cycle(self, message: str, *, stop: bool = True) -> None:
+        self._cycle = None
+        self._stopping = stop
+        self._cancel_capture()
+        self._notice(message)
+
+    def _cancel_capture(self) -> None:
+        if self._capture is None:
+            return
+        self._capture.valid = False
+        if self._capture.future.done() or self._capture.future.cancel():
+            self._capture = None
+
+    def _switch_mode(self, snap: PlcSnapshot, mode: PlcMode) -> None:
+        if snap.mode_request is None or not snap.idle or self._cycle or self._manual_pending or self._mode_pending:
+            self._notice("请在工位空闲且已配置模式切换点位时切换模式")
+            return
+        self.plc.request_mode(mode)
+        self._mode_pending = (mode, time.monotonic() + self.ACK_TIMEOUT_S)
+        self._notice("已请求切换模式，等待 PLC 确认")
+
+    def _manual_action(self, snap: PlcSnapshot, action: ManualAction, command: int, recipe: MotorRecipe) -> None:
+        stop_drag = action is ManualAction.DRAG and command == 2
+        if (
+            snap.mode != PlcMode.MANUAL or snap.manual_cmd_seq is None or self._mode_pending
+            or (not stop_drag and (self._manual_pending or snap.faulted))
+        ):
+            self._notice("PLC 手动动作未就绪，请核对实际模式和手动点位")
+            return
+        if action.needs_zero_speed(command) and not (snap.status_word & PlcStatus.ZERO_SPEED):
+            self._notice("请等待 PLC 确认轴零速")
+            return
+        sequence = _next_sequence(snap.manual_cmd_seq, snap.manual_ack_seq)
+        self.plc.send_manual(action, command, sequence, recipe)
+        self._manual_pending = (sequence, time.monotonic() + self.ACK_TIMEOUT_S)
+        self._notice(f"已发送手动动作 {sequence}，等待 PLC 确认")
+
+    def _service_auxiliary(self, snap: PlcSnapshot) -> None:
+        now = time.monotonic()
+        if self._mode_pending:
+            mode, deadline = self._mode_pending
+            if snap.mode == mode or now >= deadline:
+                self.plc.request_mode(PlcMode.DISABLED)
+                self._mode_pending = None
+                self._notice("PLC 已确认模式切换" if snap.mode == mode else "PLC 未确认模式切换")
+        if self._manual_pending:
+            sequence, deadline = self._manual_pending
+            status = snap.manual_cmd_status if snap.manual_ack_seq == sequence else 0
+            if status in (2, 3) or (status != 1 and now >= deadline):
+                self._manual_pending = None
+                messages = {2: "PLC 手动动作完成", 3: f"PLC 手动动作拒绝 · {self._fault_text(snap)}"}
+                self._notice(messages.get(status, "PLC 未确认手动动作"))
+
+    @staticmethod
+    def _fault_text(snap: PlcSnapshot) -> str:
+        if snap.error_code:
+            return f"故障码 {snap.error_code}"
+        if snap.step_state == PlcStep.FAULT:
+            return "工装故障"
+        return "请核对 PLC 模式和工装状态"

@@ -9,7 +9,7 @@ from ipaddress import AddressValueError, IPv4Address
 from typing import Dict, Optional, Union
 
 from drivers.base_device import BaseDevice, DeviceConnectionError
-from models.calibration import MotorRecipe, PlcSnapshot
+from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStatus
 
 
 class FinsProtocolError(DeviceConnectionError):
@@ -19,38 +19,65 @@ class FinsProtocolError(DeviceConnectionError):
 @dataclass(frozen=True)
 class _DmPoint:
     word: int
-    bit: Optional[int]
     kind: str
 
     @property
     def word_count(self) -> int:
         return 2 if self.kind == "real" else 1
 
-    @property
-    def data_size(self) -> int:
-        return 1 if self.bit is not None else self.word_count * 2
-
-    def encode_address(self) -> bytes:
-        area = 0x02 if self.bit is not None else 0x82
-        return struct.pack(">BHBH", area, self.word, self.bit or 0, self.word_count)
-
 
 class FinsPlcDriver(BaseDevice):
     MEMORY_READ = b"\x01\x01"
     MEMORY_WRITE = b"\x01\x02"
     LAST_DM_WORD = 15999
-    DM_ADDRESS = re.compile(r"%?D([0-9]+)(?:\.([0-9]{1,2}))?", re.IGNORECASE)
+    DM_ADDRESS = re.compile(r"%?D([0-9]+)(?:\s*[-–—]\s*%?D?([0-9]+))?", re.IGNORECASE)
     POINT_TYPES = {
         "plc_step_state": "int",
         "plc_actual_rpm": "real",
         "plc_iter_count": "int",
         "plc_error_code": "uint",
+        "plc_mode": "int",
+        "plc_status_word": "uint",
+        "plc_auto_start_ack_seq": "uint",
+        "plc_measure_req_seq": "uint",
+        "plc_measure_ack_seq": "uint",
         "pc_heartbeat": "uint",
-        "pc_scan_unlocked": "bool",
+        "pc_auto_start_seq": "uint",
+        "pc_auto_stop_req": "uint",
         "pc_target_rpm": "real",
         "pc_drag_dir": "int",
         "pc_adjust_mech_deg": "real",
         "pc_measure_decision": "int",
+        "pc_measure_result_seq": "uint",
+        "pc_mode_request": "int",
+        **{action.value: "uint" for action in ManualAction},
+        "pc_manual_cmd_seq": "uint",
+        "plc_manual_ack_seq": "uint",
+        "plc_manual_cmd_status": "uint",
+    }
+    MANUAL_POINTS = {
+        *(action.value for action in ManualAction),
+        "pc_manual_cmd_seq", "plc_manual_ack_seq", "plc_manual_cmd_status",
+    }
+    OPTIONAL_POINTS = {"plc_error_code", "pc_mode_request"} | MANUAL_POINTS
+    SNAPSHOT_FIELDS = {
+        "plc_step_state": "step_state",
+        "plc_actual_rpm": "actual_rpm",
+        "plc_iter_count": "iter_count",
+        "plc_error_code": "error_code",
+        "plc_mode": "mode",
+        "plc_status_word": "status_word",
+        "pc_heartbeat": "heartbeat",
+        "pc_auto_start_seq": "auto_start_seq",
+        "plc_auto_start_ack_seq": "auto_start_ack_seq",
+        "pc_auto_stop_req": "auto_stop_req",
+        "plc_measure_req_seq": "measure_req_seq",
+        "pc_measure_result_seq": "measure_result_seq",
+        "plc_measure_ack_seq": "measure_ack_seq",
+        "pc_manual_cmd_seq": "manual_cmd_seq",
+        "plc_manual_ack_seq": "manual_ack_seq",
+        "plc_manual_cmd_status": "manual_cmd_status",
+        "pc_mode_request": "mode_request",
     }
 
     def __init__(self, config: dict):
@@ -58,7 +85,6 @@ class FinsPlcDriver(BaseDevice):
         self._socket: Optional[socket.socket] = None
         self._connected = False
         self._service_id = 0
-        self._heartbeat = 0
         self._points: Dict[str, _DmPoint] = {}
 
     @property
@@ -72,8 +98,6 @@ class FinsPlcDriver(BaseDevice):
             raise DeviceConnectionError("PLC transport 须为 udp")
 
         self._points = self._parse_points()
-        self._source_node = self._int_setting("source_node", "PC FINS 节点号", 1, 254)
-        self._destination_node = self._int_setting("destination_node", "PLC FINS 节点号", 1, 254)
         order = self.config.get("real_word_order")
         if order not in ("low_high", "high_low"):
             raise DeviceConnectionError("PLC REAL 字序须为 low_high 或 high_low")
@@ -96,6 +120,12 @@ class FinsPlcDriver(BaseDevice):
             if local_port:
                 udp_socket.bind(("", local_port))
             udp_socket.connect((self.ip, port))
+            source_ip = udp_socket.getsockname()[0] if self.config.get("source_node") is None else None
+            self._source_node = self._node_setting("source_node", "本机", source_ip)
+            self._destination_node = self._node_setting("destination_node", "PLC", self.ip)
+        except DeviceConnectionError:
+            udp_socket.close()
+            raise
         except (OSError, OverflowError) as error:
             if udp_socket is not None:
                 udp_socket.close()
@@ -112,63 +142,104 @@ class FinsPlcDriver(BaseDevice):
     def read_snapshot(self) -> PlcSnapshot:
         self.connect()
         try:
-            snapshot = PlcSnapshot(
-                connected=True,
-                step_state=int(self._read_value("plc_step_state")),
-                actual_rpm=float(self._read_value("plc_actual_rpm")),
-                iter_count=int(self._read_value("plc_iter_count")),
-                error_code=int(self._read_value("plc_error_code")),
-                scan_unlocked=bool(self._read_value("pc_scan_unlocked")),
-                mode_label=f"NX1P2 ({self.ip})",
-            )
+            values = self._read_snapshot_fields()
         except DeviceConnectionError:
             self.disconnect()
             raise
         self._connected = True
-        return snapshot
+        values["status_word"] = PlcStatus(values["status_word"])
+        return PlcSnapshot(connected=True, mode_label=f"NX1P2 ({self.ip})", **values)
 
-    def send_heartbeat_and_recipe(self, scan_unlocked: bool, recipe: MotorRecipe) -> None:
-        if not self.is_connected:
-            return
-        if not scan_unlocked:
-            self._write_value("pc_scan_unlocked", False)
-        self._heartbeat = (self._heartbeat + 1) % 65535
-        self._write_value("pc_heartbeat", self._heartbeat)
-        self._write_value("pc_target_rpm", recipe.servo_target_rpm)
-        self._write_value("pc_drag_dir", recipe.calib_direction)
-        if scan_unlocked:
-            self._write_value("pc_scan_unlocked", True)
+    def send_heartbeat(self, previous: int) -> None:
+        self._write_values({"pc_heartbeat": (previous + 1) & 0xFFFF})
 
-    def send_decision(self, decision_code: int, adjust_mech_deg: float = 0.0) -> None:
-        if not self.is_connected:
-            raise DeviceConnectionError("PLC FINS/UDP 未连接")
-        self._write_value("pc_adjust_mech_deg", adjust_mech_deg)
-        self._write_value("pc_measure_decision", decision_code)
+    def start_auto(self, sequence: int, recipe: MotorRecipe) -> None:
+        self._write_recipe(recipe)
+        self._write_values({"pc_auto_start_seq": sequence})
 
-    def _read_value(self, name: str) -> Union[int, float, bool]:
-        point = self._points[name]
-        data = self._exchange(self.MEMORY_READ, point.encode_address(), point.data_size)
+    def stop_auto(self, requested: bool) -> None:
+        self._write_values({"pc_auto_stop_req": int(requested)})
+
+    def send_decision(self, sequence: int, decision_code: int, adjust_mech_deg: float) -> None:
+        self._write_values({"pc_adjust_mech_deg": adjust_mech_deg, "pc_measure_decision": decision_code})
+        self._write_values({"pc_measure_result_seq": sequence})
+
+    def request_mode(self, mode: PlcMode) -> None:
+        self._write_values({"pc_mode_request": mode})
+
+    def send_manual(self, action: ManualAction, command: int, sequence: int, recipe: MotorRecipe) -> None:
+        if not self.MANUAL_POINTS.issubset(self._points):
+            raise ValueError("请配置手动动作的现场 DM 地址")
+        if action is ManualAction.DRAG and command == 1:
+            self._write_recipe(recipe)
+        self._write_values({item.value: command if item is action else 0 for item in ManualAction})
+        self._write_values({"pc_manual_cmd_seq": sequence})
+
+    def _write_recipe(self, recipe: MotorRecipe) -> None:
+        direction = recipe.drag_direction_command
+        if type(direction) is not int or direction not in (-1, 1):
+            raise ValueError("配方的 PLC 反拖方向须为 1 或 -1")
+        if not math.isfinite(recipe.servo_target_rpm) or recipe.servo_target_rpm <= 0:
+            raise ValueError("配方的反拖目标转速须为正数")
+        self._write_values({"pc_target_rpm": recipe.servo_target_rpm, "pc_drag_dir": direction})
+
+    def _read_snapshot_fields(self) -> dict:
+        manual_mapped = self.MANUAL_POINTS.issubset(self._points)
+        fields = [name for name in self.SNAPSHOT_FIELDS if name in self._points
+                  and (manual_mapped or name not in self.MANUAL_POINTS)]
+        fields.sort(key=lambda name: self._points[name].word)
+        result = {}
+        while fields:
+            start = self._points[fields[0]].word
+            # 将同一区段内的 PLC 状态和握手字放在一次 DM 读取中。
+            batch = [name for name in fields if self._points[name].word - start < 48]
+            last = self._points[batch[-1]]
+            count = last.word + last.word_count - start
+            data = self._exchange(self.MEMORY_READ, self._address(start, count), count * 2)
+            for name in batch:
+                point = self._points[name]
+                index = (point.word - start) * 2
+                result[self.SNAPSHOT_FIELDS[name]] = self._decode(name, point, data[index:index + point.word_count * 2])
+            fields = fields[len(batch):]
+        return result
+
+    def _decode(self, name: str, point: _DmPoint, data: bytes) -> Union[int, float]:
         if point.kind == "real":
             value, = struct.unpack(">f", self._ordered_real_bytes(data))
             if not math.isfinite(value):
                 raise FinsProtocolError(f"PLC {name} 返回了无效 REAL")
             return value
-        value = int.from_bytes(data, "big", signed=point.kind == "int")
-        if point.kind == "bool":
-            if value not in (0, 1):
-                raise FinsProtocolError(f"PLC {name} 返回了无效 BOOL")
-            return bool(value)
-        return value
+        return int.from_bytes(data, "big", signed=point.kind == "int")
 
-    def _write_value(self, name: str, value: Union[int, float, bool]) -> None:
-        point = self._points[name]
+    def _encode(self, name: str, point: _DmPoint, value: Union[int, float]) -> bytes:
         if point.kind == "real":
             if not math.isfinite(value):
-                raise DeviceConnectionError(f"PLC {name} 的 REAL 值必须有限")
-            data = self._ordered_real_bytes(struct.pack(">f", value))
-        else:
-            data = int(value).to_bytes(point.data_size, "big", signed=point.kind == "int")
-        self._exchange(self.MEMORY_WRITE, point.encode_address() + data, 0)
+                raise ValueError(f"PLC {name} 的 REAL 值必须有限")
+            return self._ordered_real_bytes(struct.pack(">f", value))
+        return int(value).to_bytes(2, "big", signed=point.kind == "int")
+
+    def _write_values(self, values: dict) -> None:
+        if not self.is_connected:
+            raise DeviceConnectionError("PLC FINS/UDP 未连接")
+        writes = []
+        for name, value in values.items():
+            point = self._points.get(name)
+            if point is None:
+                raise ValueError(f"未配置现场 PLC 点位 {name}")
+            writes.append((point.word, self._encode(name, point, value)))
+        # 同一命令的相邻数据合并写，序号由调用者另发一帧提交。
+        start, data = writes[0]
+        for word, payload in writes[1:]:
+            if word == start + len(data) // 2:
+                data += payload
+            else:
+                self._exchange(self.MEMORY_WRITE, self._address(start, len(data) // 2) + data, 0)
+                start, data = word, payload
+        self._exchange(self.MEMORY_WRITE, self._address(start, len(data) // 2) + data, 0)
+
+    @staticmethod
+    def _address(word: int, count: int) -> bytes:
+        return struct.pack(">BHBH", 0x82, word, 0, count)
 
     def _ordered_real_bytes(self, data: bytes) -> bytes:
         return data[2:] + data[:2] if self._low_word_first else data
@@ -212,22 +283,25 @@ class FinsPlcDriver(BaseDevice):
         addresses = self.config.get("addresses", {})
         if not isinstance(addresses, dict):
             raise DeviceConnectionError("PLC FINS 点表 addresses 须为 JSON 对象")
-        missing = [name for name in self.POINT_TYPES if not addresses.get(name)]
+        unmapped = (None, "", "\\")
+        missing = [name for name in self.POINT_TYPES if name not in self.OPTIONAL_POINTS
+                   and addresses.get(name) in unmapped]
         if missing:
             raise DeviceConnectionError(f"请填写 PLC FINS 点位：{', '.join(missing)}")
 
         points = {}
         occupied_words = {}
         for name, kind in self.POINT_TYPES.items():
+            if addresses.get(name) in unmapped:
+                continue
             match = self.DM_ADDRESS.fullmatch(str(addresses[name]).strip())
             if match is None:
                 raise DeviceConnectionError(f"PLC 点位 {name} 须为 DM 地址，例如 D100")
-            word, bit_text = match.groups()
-            bit = int(bit_text) if bit_text is not None else None
-            if bit is not None and (kind != "bool" or bit > 15):
-                raise DeviceConnectionError(f"PLC 点位 {name} 的 DM 位地址无效")
-            point = _DmPoint(int(word), bit, kind)
+            word, end_text = match.groups()
+            point = _DmPoint(int(word), kind)
             last_word = point.word + point.word_count - 1
+            if end_text is not None and int(end_text) != last_word:
+                raise DeviceConnectionError(f"PLC 点位 {name} 的 DM 字数须为 {point.word_count}")
             if last_word > self.LAST_DM_WORD:
                 raise DeviceConnectionError(f"PLC 点位 {name} 超出 NX1P2 DM 范围")
             for address in range(point.word, last_word + 1):
@@ -237,6 +311,14 @@ class FinsPlcDriver(BaseDevice):
                 occupied_words[address] = name
             points[name] = point
         return points
+
+    def _node_setting(self, key: str, label: str, ip: Optional[str]) -> int:
+        if self.config.get(key) is not None:
+            return self._int_setting(key, f"{label} FINS 节点号", 1, 254)
+        node = int(IPv4Address(ip)) & 0xFF
+        if not 1 <= node <= 254:
+            raise DeviceConnectionError(f"请填写 {label} FINS 节点号")
+        return node
 
     def _int_setting(self, key: str, label: str, minimum: int, maximum: int) -> int:
         value = self.config.get(key)

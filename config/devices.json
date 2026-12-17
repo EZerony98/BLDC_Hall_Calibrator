@@ -17,7 +17,7 @@
     "hall_threshold_v": 2.0
   },
   "omron_plc": {
-    "enabled": false,
+    "enabled": true,
     "ip_address": "192.168.250.1",
     "poll_interval_ms": 50,
     "transport": "udp",
@@ -28,16 +28,30 @@
     "destination_node": null,
     "real_word_order": "low_high",
     "addresses": {
-      "plc_step_state": null,
-      "plc_actual_rpm": null,
-      "plc_iter_count": null,
-      "plc_error_code": null,
-      "pc_heartbeat": null,
-      "pc_scan_unlocked": null,
-      "pc_target_rpm": null,
-      "pc_drag_dir": null,
-      "pc_adjust_mech_deg": null,
-      "pc_measure_decision": null
+      "pc_heartbeat": "D3502",
+      "pc_auto_start_seq": "D3510",
+      "plc_auto_start_ack_seq": "D3511",
+      "pc_auto_stop_req": "D3512",
+      "plc_step_state": "D3513",
+      "plc_measure_req_seq": "D3514",
+      "pc_measure_result_seq": "D3515",
+      "plc_iter_count": "D3516",
+      "pc_adjust_mech_deg": "D3517",
+      "pc_measure_decision": "D3519",
+      "plc_measure_ack_seq": "D3520",
+      "plc_mode": "D3521",
+      "pc_target_rpm": "D3522",
+      "pc_drag_dir": "D3524",
+      "plc_actual_rpm": "D3525",
+      "plc_status_word": "D3527",
+      "pc_manual_drag_cmd": null,
+      "pc_manual_motor_clamp_cmd": null,
+      "pc_manual_magnet_clamp_cmd": null,
+      "pc_manual_cmd_seq": null,
+      "plc_manual_ack_seq": null,
+      "plc_manual_cmd_status": null,
+      "pc_mode_request": null,
+      "plc_error_code": null
     }
   }
 }

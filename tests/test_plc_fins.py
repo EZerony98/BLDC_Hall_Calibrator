@@ -1,98 +1,136 @@
+import json
 import struct
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from drivers.base_device import DeviceConnectionError
 from drivers.plc_fins import FinsPlcDriver, FinsProtocolError
-from models.calibration import MotorRecipe
+from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcStatus
 
 
 class FinsPlcDriverTests(unittest.TestCase):
     def setUp(self):
-        self.config = {
-            "transport": "udp",
-            "ip_address": "127.0.0.1",
-            "port": 9600,
-            "local_port": 0,
-            "timeout_seconds": 0.5,
-            "source_node": 10,
-            "destination_node": 7,
-            "real_word_order": "low_high",
-            "addresses": {
-                "plc_step_state": "D100",
-                "plc_actual_rpm": "%D101",
-                "plc_iter_count": "D103",
-                "plc_error_code": "D104",
-                "pc_heartbeat": "D200",
-                "pc_scan_unlocked": "D201.04",
-                "pc_target_rpm": "D202",
-                "pc_drag_dir": "D204",
-                "pc_adjust_mech_deg": "D205",
-                "pc_measure_decision": "D207",
-            },
-        }
+        config_file = Path(__file__).resolve().parents[1] / "config" / "devices.json"
+        self.config = json.loads(config_file.read_text(encoding="utf-8"))["omron_plc"]
+        self.config.update(ip_address="127.0.0.7", source_node=10, destination_node=7)
         self.driver = FinsPlcDriver(self.config)
         self.addCleanup(self.driver.close)
+        self.memory = {}
+        self.reject_address = None
 
     def test_requires_a_complete_nonoverlapping_point_map_before_opening_udp(self):
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
-            self.config["addresses"]["pc_measure_decision"] = None
-            with self.assertRaisesRegex(DeviceConnectionError, "pc_measure_decision"):
+            addresses = self.config["addresses"]
+            addresses["pc_measure_result_seq"] = None
+            with self.assertRaisesRegex(DeviceConnectionError, "pc_measure_result_seq"):
                 self.driver.connect()
-            self.config["addresses"]["pc_measure_decision"] = "D206"
-            with self.assertRaisesRegex(DeviceConnectionError, "D206.*重叠"):
+            addresses["pc_measure_result_seq"] = "D3518"
+            with self.assertRaisesRegex(DeviceConnectionError, "D3518.*重叠"):
+                self.driver.connect()
+            addresses["pc_measure_result_seq"] = "D3515"
+            addresses["pc_adjust_mech_deg"] = "%D3517-3519"
+            with self.assertRaisesRegex(DeviceConnectionError, "DM 字数须为 2"):
                 self.driver.connect()
             socket_factory.assert_not_called()
 
-    def test_reads_snapshot_and_writes_recipe_and_decision_in_order(self):
+    def test_reads_snapshot_and_writes_payload_before_sequence(self):
+        self.memory.update({
+            3502: 65535, 3510: 22, 3511: 22, 3513: 30, 3514: 37, 3515: 36,
+            3516: 2, 3520: 35, 3521: 2, 3527: PlcStatus.STABLE_SPEED | PlcStatus.AUTO_RUNNING,
+        })
+        self.memory[3526], self.memory[3525] = struct.unpack(">HH", struct.pack(">f", -1800.0))
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
-            udp = socket_factory.return_value
-            rpm = struct.pack(">f", -1800.0)
-            replies = iter((b"\x00\x1e", rpm[2:] + rpm[:2], b"\x00\x02", b"\x00\x00", b"\x01"))
+            udp = self._bind(socket_factory)
+            snap = self.driver.read_snapshot()
+            udp.send.assert_called_once_with(bytes.fromhex("80 00 02 00 07 00 00 0A 00 01 01 01 82 0D AE 00 00 1A"))
+            self.assertEqual((snap.step_state, snap.actual_rpm, snap.iter_count), (30, -1800.0, 2))
+            self.assertEqual((snap.auto_start_ack_seq, snap.measure_req_seq, snap.measure_ack_seq), (22, 37, 35))
+            self.assertTrue(snap.can_measure)
+            self.assertIsNone(snap.error_code)
+            self.assertIsNone(snap.manual_cmd_seq)
+            self.assertIsNone(snap.mode_request)
 
-            def receive(_):
-                frame = udp.send.call_args.args[0]
-                suffix = next(replies) if frame[11] == 1 else b""
-                return self._response(frame, data=suffix)
-
-            udp.recv.side_effect = receive
-            snapshot = self.driver.read_snapshot()
-            self.assertEqual((snapshot.step_state, snapshot.actual_rpm, snapshot.iter_count), (30, -1800.0, 2))
-            self.assertTrue(snapshot.scan_unlocked)
-            self.driver.send_heartbeat_and_recipe(True, MotorRecipe(calib_direction=-1))
-            self.driver.send_decision(1, -2.5)
-
-            requests = [call.args[0] for call in udp.send.call_args_list]
-            self.assertEqual(requests[0], bytes.fromhex("80 00 02 00 07 00 00 0A 00 01 01 01 82 00 64 00 00 01"))
-            self.assertEqual(requests[4][10:], bytes.fromhex("01 01 02 00 C9 04 00 01"))
-            self.assertEqual([frame[10:] for frame in requests[5:]], [
-                bytes.fromhex("01 02 82 00 C8 00 00 01 00 01"),
-                bytes.fromhex("01 02 82 00 CA 00 00 02 00 00 44 E1"),
-                bytes.fromhex("01 02 82 00 CC 00 00 01 FF FF"),
-                bytes.fromhex("01 02 02 00 C9 04 00 01 01"),
-                bytes.fromhex("01 02 82 00 CD 00 00 02 00 00 C0 20"),
-                bytes.fromhex("01 02 82 00 CF 00 00 01 00 01"),
+            udp.send.reset_mock()
+            self.driver.send_heartbeat(snap.heartbeat)
+            self.driver.start_auto(23, MotorRecipe(calib_direction=-1, plc_drag_direction=1))
+            self.driver.send_decision(37, 1, -2.5)
+            self.driver.stop_auto(True)
+            self.assertEqual(self._writes(udp), [
+                (3502, (0,)), (3522, (0, 0x44E1, 1)), (3510, (23,)),
+                (3517, (0, 0xC020, 1)), (3515, (37,)), (3512, (1,)),
             ])
 
-    def test_rejects_error_reply_and_never_publishes_decision_after_angle_write_fails(self):
+    def test_rejects_error_reply_without_committing_result_sequence(self):
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
-            udp = socket_factory.return_value
-            read_replies = iter((b"\x00\x1e", bytes(4), bytes(2), bytes(2), b"\x00"))
-
-            def receive(_):
-                frame = udp.send.call_args.args[0]
-                if frame[11] == 1:
-                    return self._response(frame, data=next(read_replies))
-                return self._response(frame, end_code=b"\x11\x03")
-
-            udp.recv.side_effect = receive
+            udp = self._bind(socket_factory)
             self.driver.read_snapshot()
             udp.send.reset_mock()
+            self.reject_address = 3517
             with self.assertRaisesRegex(FinsProtocolError, "0x1103"):
-                self.driver.send_decision(1, -2.5)
-            udp.send.assert_called_once()
+                self.driver.send_decision(129, 1, -2.5)
+            self.assertEqual(self._writes(udp), [(3517, (0, 0xC020, 1))])
             udp.close.assert_called_once()
             self.assertFalse(self.driver.is_connected)
+
+    def test_manual_requires_optional_mapping_and_sends_one_nonzero_command(self):
+        with patch("drivers.plc_fins.socket.socket") as socket_factory:
+            udp = self._bind(socket_factory)
+            self.driver.read_snapshot()
+            with self.assertRaisesRegex(ValueError, "现场 DM"):
+                self.driver.send_manual(ManualAction.MAGNET_CLAMP, 1, 51, MotorRecipe())
+            self.assertEqual(self._writes(udp), [])
+            self.driver.disconnect()
+
+            for index, name in enumerate((
+                *(action.value for action in ManualAction), "pc_manual_cmd_seq", "plc_manual_ack_seq",
+                "plc_manual_cmd_status", "pc_mode_request", "plc_error_code",
+            )):
+                self.config["addresses"][name] = f"D{3600 + index}"
+            self.memory.update({3603: 50, 3604: 49, 3605: 2})
+            snap = self.driver.read_snapshot()
+            self.assertEqual((snap.manual_cmd_seq, snap.manual_ack_seq, snap.manual_cmd_status), (50, 49, 2))
+            self.driver.send_manual(ManualAction.MAGNET_CLAMP, 1, 51, MotorRecipe())
+            self.driver.request_mode(PlcMode.MANUAL)
+            self.assertEqual(self._writes(udp), [(3600, (0, 0, 1)), (3603, (51,)), (3606, (1,))])
+
+    def test_defaults_to_ipv4_host_octets_when_nodes_are_unspecified(self):
+        self.config.update(source_node=None, destination_node=None)
+        with patch("drivers.plc_fins.socket.socket") as socket_factory:
+            udp = self._bind(socket_factory)
+            udp.getsockname.return_value = ("127.0.0.10", 12345)
+            self.driver.read_snapshot()
+            header = udp.send.call_args.args[0][:10]
+            self.assertEqual((header[4], header[7]), (7, 10))
+
+    def _bind(self, factory):
+        udp = factory.return_value
+
+        def receive(_):
+            frame = udp.send.call_args.args[0]
+            area, address, bit, count = struct.unpack(">BHBH", frame[12:18])
+            self.assertEqual((area, bit), (0x82, 0))
+            if frame[11] == 1:
+                data = struct.pack(f">{count}H", *(self.memory.get(address + i, 0) for i in range(count)))
+                return self._response(frame, data=data)
+            if address == self.reject_address:
+                return self._response(frame, end_code=b"\x11\x03")
+            words = struct.unpack(f">{count}H", frame[18:])
+            self.memory.update({address + index: value for index, value in enumerate(words)})
+            return self._response(frame)
+
+        udp.recv.side_effect = receive
+        return udp
+
+    @staticmethod
+    def _writes(udp):
+        result = []
+        for call in udp.send.call_args_list:
+            frame = call.args[0]
+            if frame[10:12] == b"\x01\x02":
+                _, address, _, count = struct.unpack(">BHBH", frame[12:18])
+                result.append((address, struct.unpack(f">{count}H", frame[18:])))
+        return result
 
     @staticmethod
     def _response(frame, data=b"", end_code=b"\x00\x00"):

@@ -10,12 +10,13 @@ from PySide6.QtWidgets import (
 )
 
 from models.acquisition import AcquisitionReading
-from models.calibration import MotorRecipe
+from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot
 from services.acquisition_service import combine_bidirectional_measurements
 from services.config_service import ConfigAndRecipeManager
 from services.database import CalibrationDatabase
 from ui.analysis_theme import INDUSTRIAL_DARK_QSS
 from ui.capture_view import CaptureView
+from ui.plc_controls import PlcControls
 from ui.production_view import ProductionOperatorView
 from ui.rd_view import RdEngineerWorkspace
 from ui.theme import ACQUISITION_QSS
@@ -40,6 +41,11 @@ class MainCalibratorWindow(QMainWindow):
         self._latest_reading = None
         self._record_worker = None
         self._plc_worker = None
+        self._plc_snapshot = PlcSnapshot()
+        self._station_busy = False
+        self._station_start_pending = False
+        self._plc_aux_pending = False
+        self._plc_disconnecting = False
         self._confirmed_sn = ""
         self._pending_recipe = ""
         self._closing = False
@@ -95,7 +101,7 @@ class MainCalibratorWindow(QMainWindow):
         row.addWidget(self.ui.recipeCombo)
         row.addWidget(self.ui.recipeDetail)
 
-        self.btn_plc = QPushButton("启用 PLC 闭环")
+        self.btn_plc = QPushButton("连接 PLC")
         self.btn_plc.clicked.connect(self._toggle_plc)
         self.btn_plc.setVisible(bool(self.cfg_mgr.settings["omron_plc"].get("enabled", False)))
         row.addWidget(self.btn_plc)
@@ -103,6 +109,14 @@ class MainCalibratorWindow(QMainWindow):
         self.btn_mode_switch.clicked.connect(self._toggle_research)
         row.addWidget(self.btn_mode_switch)
         column.addWidget(toolbar)
+
+        self.plc_controls = PlcControls(self)
+        self.plc_controls.hide()
+        self.plc_controls.start_requested.connect(self._start_plc_test)
+        self.plc_controls.stop_requested.connect(self._stop_plc_test)
+        self.plc_controls.mode_requested.connect(self._request_plc_mode)
+        self.plc_controls.manual_requested.connect(self._request_plc_manual)
+        column.addWidget(self.plc_controls)
 
         self.status = QLabel("手动反拖 · 可直接查看波形，确认 SN 后可保存实测记录")
         self.status.setProperty("role", "muted")
@@ -142,7 +156,7 @@ class MainCalibratorWindow(QMainWindow):
             return
         if sn == self._confirmed_sn:
             return
-        if self._plc_worker is not None and self._confirmed_sn:
+        if self._station_busy or self._station_start_pending:
             self.status.setText("当前工件正在闭环，结束后可确认下一台 SN")
             return
         if self.db.barcode_exists(sn):
@@ -167,7 +181,6 @@ class MainCalibratorWindow(QMainWindow):
                 self._refresh_controls()
                 return
             self.ui.recipeCombo.setCurrentText(matched.model_code)
-        self._update_station_job()
         self.status.setText(f"已确认 SN {sn} · {self.active_recipe.model_code}")
         self._refresh_controls()
 
@@ -180,7 +193,6 @@ class MainCalibratorWindow(QMainWindow):
         self.capture.serial_since = time.time()
         self.prod_view.set_recipe(recipe)
         self.rd_view.load_recipe_into_form(recipe)
-        self._update_station_job()
         self._refresh_controls()
 
     def _on_recipe_saved(self, recipe: MotorRecipe) -> None:
@@ -226,7 +238,7 @@ class MainCalibratorWindow(QMainWindow):
 
     def _can_record(self) -> bool:
         return (
-            not self._closing and self._record_worker is None and self._plc_worker is None
+            not self._closing and self._record_worker is None and self._can_use_local_t7()
             and bool(self._confirmed_sn) and self.sn_edit.text().strip() == self._confirmed_sn
             and self._latest_reading is not None and self._latest_reading.result is not None
             and self.capture.captured_serial == self._confirmed_sn
@@ -262,7 +274,6 @@ class MainCalibratorWindow(QMainWindow):
         self.capture.serial_since = time.time()
         self.sn_edit.clear()
         self.sn_edit.setFocus()
-        self._update_station_job()
 
     @Slot()
     def _on_record_finished(self) -> None:
@@ -361,31 +372,88 @@ class MainCalibratorWindow(QMainWindow):
     @Slot()
     def _toggle_plc(self) -> None:
         if self._plc_worker is not None:
+            self._plc_disconnecting = True
             self._plc_worker.stop()
-            self.btn_plc.setEnabled(False)
+            self._refresh_controls()
             return
-        if not self.cfg_mgr.settings["omron_plc"].get("enabled") or self.capture.busy:
+        if not self.cfg_mgr.settings["omron_plc"].get("enabled") or self.capture.busy or self._record_worker:
             return
         from workers.station_controller import StationCoordinatorWorker
 
-        worker = StationCoordinatorWorker(self.base_dir, self.cfg_mgr.settings, self.active_recipe, self.db, self)
+        worker = StationCoordinatorWorker(self.base_dir, self.cfg_mgr.settings, self.db, self)
         self._plc_worker = worker
-        worker.snapshot_ready.connect(self.prod_view.on_plc_snapshot)
+        worker.snapshot_ready.connect(self._on_station_state)
+        worker.start_request_handled.connect(self._on_station_start_handled)
         worker.reading_ready.connect(self._on_station_reading)
         worker.cycle_finished.connect(self._on_station_cycle_finished)
         worker.message_ready.connect(self.status.setText)
         worker.finished.connect(self._on_plc_finished)
-        self.capture.set_manual_enabled(False)
-        self.prod_view.set_automatic(True)
+        self.plc_controls.show()
         self.operator_tabs.setCurrentWidget(self.prod_view)
-        self._update_station_job()
-        self.btn_plc.setText("退出 PLC 闭环")
+        self.btn_plc.setText("断开 PLC")
         worker.start()
         self._refresh_controls()
 
-    def _update_station_job(self) -> None:
+    def _can_use_local_t7(self) -> bool:
+        return self._plc_worker is None or (
+            self._plc_snapshot.connected and self._plc_snapshot.mode == PlcMode.MANUAL
+            and not self._station_busy and not self._plc_disconnecting
+        )
+
+    def _can_start_plc(self) -> bool:
+        return (
+            self._plc_worker is not None and not self._closing and not self._plc_disconnecting
+            and not self._station_busy and not self._station_start_pending
+            and not self._plc_aux_pending and self._record_worker is None
+            and not self.capture.busy and self._plc_snapshot.can_start
+            and bool(self._confirmed_sn) and self.sn_edit.text().strip() == self._confirmed_sn
+        )
+
+    @Slot()
+    def _start_plc_test(self) -> None:
+        if not self._can_start_plc():
+            return
+        if self._plc_worker.request_start(self.active_recipe, self._confirmed_sn):
+            self._latest_reading = None
+            self.prod_view.clear_measurement(f"SN {self._confirmed_sn} · 等待 PLC 启动确认")
+            self.stack.setCurrentWidget(self.operator_tabs)
+            self.operator_tabs.setCurrentWidget(self.prod_view)
+            self.btn_mode_switch.setText("研发分析")
+            self._station_start_pending = True
+            self._refresh_controls()
+
+    @Slot()
+    def _on_station_start_handled(self) -> None:
+        self._station_start_pending = False
+        self._refresh_controls()
+
+    @Slot()
+    def _stop_plc_test(self) -> None:
+        if self._plc_worker is not None and self._plc_snapshot.connected:
+            self._plc_worker.request_auto_stop()
+
+    @Slot(object)
+    def _request_plc_mode(self, mode: PlcMode) -> None:
         if self._plc_worker is not None:
-            self._plc_worker.set_job(self.active_recipe, self._confirmed_sn)
+            self._plc_aux_pending = self._plc_worker.request_mode(mode) or self._plc_aux_pending
+            self._refresh_controls()
+
+    @Slot(object, int)
+    def _request_plc_manual(self, action: ManualAction, command: int) -> None:
+        if self._plc_worker is not None:
+            self._plc_aux_pending = self._plc_worker.request_manual(action, command, self.active_recipe) or self._plc_aux_pending
+            self._refresh_controls()
+
+    @Slot(object, bool, bool)
+    def _on_station_state(self, snapshot: PlcSnapshot, busy: bool, auxiliary_pending: bool) -> None:
+        self._plc_snapshot = snapshot
+        self._station_busy = busy
+        self._plc_aux_pending = auxiliary_pending
+        automatic = snapshot.mode == PlcMode.AUTO or busy
+        if self.prod_view.automatic != automatic:
+            self.prod_view.set_automatic(automatic)
+        self.prod_view.on_plc_snapshot(snapshot)
+        self._refresh_controls()
 
     @Slot(object, list)
     def _on_station_reading(self, reading, iterations) -> None:
@@ -395,33 +463,51 @@ class MainCalibratorWindow(QMainWindow):
     def _on_station_cycle_finished(self, status: str, message: str, result, steps) -> None:
         self.prod_view.on_cycle_finished(status, message, result, steps)
         self._consume_serial()
+        self._refresh_controls()
 
     @Slot()
     def _on_plc_finished(self) -> None:
         worker = self._plc_worker
         self._plc_worker = None
         worker.deleteLater()
-        self.capture.set_manual_enabled(True)
+        self._plc_snapshot = PlcSnapshot()
+        self._station_busy = False
+        self._station_start_pending = False
+        self._plc_aux_pending = False
+        self._plc_disconnecting = False
+        self.plc_controls.hide()
         self.prod_view.set_automatic(False)
-        self.btn_plc.setText("启用 PLC 闭环")
+        self.btn_plc.setText("连接 PLC")
         self._on_activity_changed()
 
     def _refresh_controls(self) -> None:
-        ready = not self._closing and self._record_worker is None
+        ready = not (self._closing or self._record_worker or self._station_busy or self._station_start_pending)
         self.sn_edit.setEnabled(ready)
         self.btn_confirm_sn.setEnabled(ready and bool(self.sn_edit.text().strip()))
+        self.btn_mode_switch.setEnabled(not (self._closing or self._station_busy or self._station_start_pending))
+        local_t7 = self._can_use_local_t7()
+        if self.capture.manual_enabled != local_t7:
+            self.capture.set_manual_enabled(local_t7)
         can_record = self._can_record()
         self.prod_view.btn_record.setEnabled(can_record)
         self.live_record_button.setEnabled(can_record)
-        if self._plc_worker is not None:
-            self.ui.recipeCombo.setEnabled(not self._closing and not self._confirmed_sn)
-        can_research_capture = not self._closing and not self.rd_view.busy and self._plc_worker is None and not (
+        self.ui.recipeCombo.setEnabled(ready and not self.capture.acquiring and self.ui.recipeCombo.count() > 0)
+        can_research_capture = not self._closing and not self.rd_view.busy and local_t7 and not (
             self._direction_capture or self._next_direction
         )
         self.rd_view.btn_single.setEnabled(can_research_capture)
         self.rd_view.btn_bidir.setEnabled(can_research_capture)
-        if self._plc_worker is None:
-            self.btn_plc.setEnabled(not self._closing and not self.capture.busy)
+        self.btn_plc.setEnabled(
+            not self._closing and not self._plc_disconnecting and (
+                self._plc_worker is not None or (not self.capture.busy and self._record_worker is None)
+            )
+        )
+        if self._plc_worker is not None:
+            self.plc_controls.update_state(
+                self._plc_snapshot, live=not self._plc_disconnecting and not self._closing,
+                busy=self._station_busy or self._station_start_pending,
+                auxiliary_pending=self._plc_aux_pending, can_start=self._can_start_plc(),
+            )
 
     @Slot()
     def _on_activity_changed(self) -> None:

@@ -1,88 +1,91 @@
-"""单轮标定的判定、记录与分度指令。"""
+"""闭环测角判定及 PLC 确认后的过站记录。"""
 
+from copy import deepcopy
+from dataclasses import dataclass
+from enum import IntEnum
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Optional
 
-from models.calibration import DspResult, IterationStep, MotorRecipe, PlcSnapshot, WaveformFrame
+from models.acquisition import AcquisitionReading
+from models.calibration import DspResult, IterationStep, PlcSnapshot
 from services.database import CalibrationDatabase
 from services.springback import DirectionReversedAlarm, SpringbackCompensator
 from services.waveform_io import save_waveform_npz
 
 
+class MeasureDecision(IntEnum):
+    ADJUST = 1
+    PASS = 2
+    NG = 3
+
+
+@dataclass
+class CalibrationDecision:
+    code: MeasureDecision
+    message: str
+    num_adjustments: int
+    reading: Optional[AcquisitionReading]
+    compensator: SpringbackCompensator
+    initial_angle: Optional[float]
+    adjust_mech_deg: float = 0.0
+
+    @property
+    def result(self) -> Optional[DspResult]:
+        return self.reading.result if self.reading is not None else None
+
+
 class CalibrationService:
-    def __init__(
-        self,
-        base_dir: Path,
-        db: CalibrationDatabase,
-        compensator: SpringbackCompensator,
-        report_measurement: Callable[[WaveformFrame, DspResult, List[IterationStep]], None],
-        report_status: Callable[[str], None],
-    ) -> None:
+    def __init__(self, base_dir: Path, db: CalibrationDatabase) -> None:
         self.base_dir = base_dir
         self.db = db
-        self.compensator = compensator
-        self.report_measurement = report_measurement
-        self.report_status = report_status
 
     def evaluate_iteration(
-        self,
-        snap: PlcSnapshot,
-        frame: WaveformFrame,
-        res: DspResult,
-        recipe: MotorRecipe,
-        barcode: str,
-        initial_park_deg: Optional[float],
-        send_decision: Callable[[int, float], None],
-    ) -> Optional[Tuple[str, str, List[IterationStep]]]:
-        # 来料不良直接拦截。
-        if not res.incoming_ok:
-            if res.angle_valid:
-                step = IterationStep(snap.iter_count, res.park_angle_deg, res.delta_elec_deg, 0.0)
-                self.compensator.history.append(step)
-            steps_copy = list(self.compensator.history)
-            self.report_measurement(frame, res, steps_copy)
+        self, snap: PlcSnapshot, reading: Optional[AcquisitionReading],
+        compensator: SpringbackCompensator, initial_angle: Optional[float],
+        capture_error: str = "",
+    ) -> CalibrationDecision:
+        # 只有 PLC 确认序号后才采用本轮更新的回弹学习结果。
+        trial = deepcopy(compensator)
+        result = reading.result if reading is not None else None
+        decision = CalibrationDecision(MeasureDecision.NG, "", snap.iter_count, reading, trial, initial_angle)
+        if result is None:
+            note = reading.analysis_note if reading is not None else ""
+            decision.message = capture_error or note or "T7 未得到有效测角结果"
+            return decision
 
-            ng_msg = "; ".join(res.ng_reasons)
-            wf_path = save_waveform_npz(frame, self.base_dir, barcode, prefix="NG_INCOMING")
-            self.db.save_production_run(
-                barcode, recipe, initial_park_deg, res, steps_copy, "NG",
-                ng_reason=ng_msg, waveform_path=str(wf_path),
-            )
-            send_decision(3, 0.0)
-            return "NG", f"来料异常拦截: {ng_msg}", steps_copy
+        if result.angle_valid and decision.initial_angle is None:
+            decision.initial_angle = result.park_angle_deg
+        if not result.incoming_ok:
+            if result.angle_valid:
+                trial.history.append(IterationStep(snap.iter_count, result.park_angle_deg, result.delta_elec_deg, 0.0))
+            decision.message = "，".join(result.ng_reasons) or "来料参数超限"
+            return decision
 
         try:
-            cmd_mech = self.compensator.compute_next_mech_step(
-                snap.iter_count, res.park_angle_deg, res.delta_elec_deg
-            )
-        except DirectionReversedAlarm as alarm_err:
-            steps_copy = list(self.compensator.history)
-            self.report_measurement(frame, res, steps_copy)
-            send_decision(3, 0.0)
-            return "NG", str(alarm_err), steps_copy
+            step = trial.compute_next_mech_step(snap.iter_count, result.park_angle_deg, result.delta_elec_deg)
+        except DirectionReversedAlarm as error:
+            decision.message = str(error)
+            return decision
 
-        steps_copy = list(self.compensator.history)
-        self.report_measurement(frame, res, steps_copy)
+        if result.is_pass:
+            decision.code = MeasureDecision.PASS
+            decision.message = f"第 {snap.iter_count} 次复测命中合格区 ({result.park_angle_deg:+.2f}°)"
+        elif snap.iter_count >= trial.recipe.max_adjust_iterations:
+            trial.history[-1].cmd_mech_deg = 0.0
+            decision.message = f"达到最大调角次数，残余电角 {result.delta_elec_deg:+.2f}°"
+        else:
+            decision.code = MeasureDecision.ADJUST
+            decision.adjust_mech_deg = step
+            decision.message = f"第 {snap.iter_count + 1} 次分度修调 · 机械角 {step:+.2f}°"
+        return decision
 
-        if res.is_pass:
-            self.db.save_production_run(barcode, recipe, initial_park_deg, res, steps_copy, "PASS")
-            send_decision(2, 0.0)
-            message = f"第 {snap.iter_count} 次复测命中合格区 ({res.park_angle_deg:+.2f}°)"
-            return "PASS", message, steps_copy
-
-        if snap.iter_count >= recipe.max_adjust_iterations:
-            ng_msg = f"超最大修调次数 ({recipe.max_adjust_iterations} 次)，残余偏差 {res.delta_elec_deg:+.2f}°"
-            wf_path = save_waveform_npz(frame, self.base_dir, barcode, prefix="NG_MAXITER")
-            self.db.save_production_run(
-                barcode, recipe, initial_park_deg, res, steps_copy, "NG",
-                ng_reason=ng_msg, waveform_path=str(wf_path),
-            )
-            send_decision(3, 0.0)
-            return "NG", ng_msg, steps_copy
-
-        self.report_status(
-            f"第 {snap.iter_count + 1}/{recipe.max_adjust_iterations} 次自动分度修调: "
-            f"电角偏差 {res.delta_elec_deg:+.2f}° -> 下发轴机械转角 {cmd_mech:+.2f}°"
+    def record_cycle(self, serial: str, decision: CalibrationDecision) -> None:
+        waveform_path = ""
+        if decision.code == MeasureDecision.NG and decision.reading is not None:
+            waveform_path = str(save_waveform_npz(decision.reading.frame, self.base_dir, serial, prefix="NG_PLC"))
+        self.db.save_production_run(
+            serial, decision.compensator.recipe, decision.initial_angle, decision.result,
+            decision.compensator.history, decision.code.name,
+            ng_reason=decision.message if decision.code == MeasureDecision.NG else "",
+            waveform_path=waveform_path, iteration_count=decision.num_adjustments,
         )
-        send_decision(1, cmd_mech)
-        return None

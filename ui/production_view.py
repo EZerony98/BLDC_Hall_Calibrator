@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from models.calibration import DspResult, IterationStep, MotorRecipe, PlcSnapshot
+from models.calibration import DspResult, IterationStep, MotorRecipe, PlcMode, PlcSnapshot
 from services.database import CalibrationDatabase
 from ui.radar_widget import ClarkeParkRadarWidget
 
@@ -247,23 +247,27 @@ class ProductionOperatorView(QWidget):
         self.btn_record.setVisible(not automatic)
         if not automatic:
             self.lbl_plc_step.setText("手动反拖 · T7 实测")
+            self.lbl_plc_step.setToolTip("")
         self.clear_measurement()
 
     def on_plc_snapshot(self, snap: PlcSnapshot) -> None:
         if not snap.connected:
-            self.lbl_plc_step.setText(f"{snap.mode_label}  |  未连接")
+            self.lbl_plc_step.setText("PLC 未连接")
+            self.lbl_plc_step.setToolTip("")
             return
         state_names = {
             0: "0-待机空位",
-            10: "10-待扫码/待启动",
+            10: "10-准备装夹",
             20: "20-伺服反拖加速中",
             30: "30-伺服稳速采集中",
             40: "40-夹爪锁磁钢分度中",
+            50: "50-分度完成",
             90: "90-本台标定完成待下料",
             99: "99-工装急停/伺服报警",
         }
-        st_txt = state_names.get(snap.step_state, f"状态-{snap.step_state}")
-        self.lbl_plc_step.setText(f"{snap.mode_label}  |  {st_txt}  |  {snap.actual_rpm:.0f} RPM")
+        step = state_names.get(snap.step_state, f"步序 {snap.step_state}")
+        self.lbl_plc_step.setText(step if snap.mode == PlcMode.AUTO else "PLC · T7 实测")
+        self.lbl_plc_step.setToolTip(snap.mode_label)
 
     def on_measurement(self, frame, res: DspResult, iterations: List[IterationStep]) -> None:
         self.radar.update_state(self.recipe, res, iterations)
