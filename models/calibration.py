@@ -199,6 +199,8 @@ class IterationStep:
 
 
 class PlcMode(IntEnum):
+    """上位机模式及 pc_mode_request 编号。PLC 反馈由驱动转换。"""
+
     DISABLED = 0
     MANUAL = 1
     AUTO = 2

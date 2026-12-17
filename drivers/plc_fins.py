@@ -31,6 +31,7 @@ class FinsPlcDriver(BaseDevice):
     MEMORY_WRITE = b"\x01\x02"
     LAST_DM_WORD = 15999
     DM_ADDRESS = re.compile(r"%?D([0-9]+)(?:\s*[-–—]\s*%?D?([0-9]+))?", re.IGNORECASE)
+    MODE_FEEDBACK = {0: PlcMode.DISABLED, 1: PlcMode.AUTO, 2: PlcMode.MANUAL}
     POINT_TYPES = {
         "plc_step_state": "int",
         "plc_actual_rpm": "real",
@@ -148,6 +149,7 @@ class FinsPlcDriver(BaseDevice):
             raise
         self._connected = True
         values["status_word"] = PlcStatus(values["status_word"])
+        values["mode"] = self.MODE_FEEDBACK.get(values["mode"], values["mode"])
         return PlcSnapshot(connected=True, mode_label=f"NX1P2 ({self.ip})", **values)
 
     def send_heartbeat(self, previous: int) -> None:

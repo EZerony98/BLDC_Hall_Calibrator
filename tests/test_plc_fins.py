@@ -37,7 +37,7 @@ class FinsPlcDriverTests(unittest.TestCase):
     def test_reads_snapshot_and_writes_payload_before_sequence(self):
         self.memory.update({
             3502: 65535, 3510: 22, 3511: 22, 3513: 30, 3514: 37, 3515: 36,
-            3516: 2, 3520: 35, 3521: 2, 3527: PlcStatus.STABLE_SPEED | PlcStatus.AUTO_RUNNING,
+            3516: 2, 3520: 35, 3521: 1, 3527: PlcStatus.STABLE_SPEED | PlcStatus.AUTO_RUNNING,
         })
         self.memory[3526], self.memory[3525] = struct.unpack(">HH", struct.pack(">f", -1800.0))
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
@@ -60,6 +60,17 @@ class FinsPlcDriverTests(unittest.TestCase):
                 (3502, (0,)), (3522, (0, 0x44E1, 1)), (3510, (23,)),
                 (3517, (0, 0xC020, 1)), (3515, (37,)), (3512, (1,)),
             ])
+
+    def test_actual_mode_uses_the_plc_feedback_codes(self):
+        self.memory[3527] = PlcStatus.ZERO_SPEED | PlcStatus.START_READY
+        with patch("drivers.plc_fins.socket.socket") as socket_factory:
+            self._bind(socket_factory)
+            for code, mode in ((0, PlcMode.DISABLED), (1, PlcMode.AUTO), (2, PlcMode.MANUAL)):
+                with self.subTest(code=code):
+                    self.memory[3521] = code
+                    snap = self.driver.read_snapshot()
+                    self.assertIs(snap.mode, mode)
+                    self.assertEqual(snap.can_start, mode is PlcMode.AUTO)
 
     def test_rejects_error_reply_without_committing_result_sequence(self):
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
