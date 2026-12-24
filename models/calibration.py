@@ -318,7 +318,7 @@ class PlcSnapshot:
 
     def manual_block_reason(self, action: ManualAction, command: int) -> str:
         if self.manual_cmd_seq is None:
-            return "手动动作与确认的 6 个现场 DM 尚未配齐"
+            return "手动命令、请求序号或确认序号的现场 DM 尚未配齐"
         if self.mode != PlcMode.MANUAL:
             return f"PLC 当前处于{self.mode_name}模式，请选择手动模式"
         if action.needs_zero_speed(command) and not self.status_word & PlcStatus.ZERO_SPEED:

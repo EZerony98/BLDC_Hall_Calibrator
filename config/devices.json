@@ -44,13 +44,13 @@
       "pc_drag_dir": "D3524",
       "plc_actual_rpm": "D3525",
       "plc_status_word": "D3527",
-      "pc_manual_drag_cmd": null,
-      "pc_manual_motor_clamp_cmd": null,
-      "pc_manual_magnet_clamp_cmd": null,
-      "pc_manual_cmd_seq": null,
-      "plc_manual_ack_seq": null,
+      "pc_manual_drag_cmd": "D3531",
+      "pc_manual_motor_clamp_cmd": "D3532",
+      "pc_manual_magnet_clamp_cmd": "D3533",
+      "pc_manual_cmd_seq": "D3529",
+      "plc_manual_ack_seq": "D3528",
       "plc_manual_cmd_status": null,
-      "pc_mode_request": null,
+      "pc_mode_request": "D3530",
       "plc_error_code": null
     }
   }

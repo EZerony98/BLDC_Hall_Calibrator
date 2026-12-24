@@ -538,7 +538,8 @@ class MainCalibratorWindow(QMainWindow):
                 f" · 停止 D3512={snap.auto_stop_req} · 调角次数 {snap.iter_count}"
             )
             if snap.manual_cmd_seq is not None:
-                state += f" · 手动请求/确认/执行状态 {snap.manual_cmd_seq}/{snap.manual_ack_seq}/{snap.manual_cmd_status}"
+                manual_status = snap.manual_cmd_status if snap.manual_cmd_status is not None else "未配置"
+                state += f" · 手动请求/确认/执行状态 {snap.manual_cmd_seq}/{snap.manual_ack_seq}/{manual_status}"
             if snap.faulted:
                 state += f" · 故障码 {snap.error_code}" if snap.error_code else " · PLC 工装故障"
         if state != self._last_plc_log_state:

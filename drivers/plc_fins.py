@@ -58,9 +58,9 @@ class FinsPlcDriver(BaseDevice):
     }
     MANUAL_POINTS = {
         *(action.value for action in ManualAction),
-        "pc_manual_cmd_seq", "plc_manual_ack_seq", "plc_manual_cmd_status",
+        "pc_manual_cmd_seq", "plc_manual_ack_seq",
     }
-    OPTIONAL_POINTS = {"plc_error_code", "pc_mode_request"} | MANUAL_POINTS
+    OPTIONAL_POINTS = {"plc_error_code", "pc_mode_request", "plc_manual_cmd_status"} | MANUAL_POINTS
     SNAPSHOT_FIELDS = {
         "plc_step_state": "step_state",
         "plc_actual_rpm": "actual_rpm",

@@ -401,9 +401,13 @@ class StationCoordinatorWorker(QThread):
         if self._manual_pending:
             sequence, deadline = self._manual_pending
             status = snap.manual_cmd_status if snap.manual_ack_seq == sequence else 0
-            if status in (2, 3) or (status != 1 and now >= deadline):
+            if status in (None, 2, 3) or (status != 1 and now >= deadline):
                 self._manual_pending = None
-                messages = {2: "PLC 手动动作完成", 3: f"PLC 手动动作拒绝 · {self._fault_text(snap)}"}
+                messages = {
+                    None: "PLC 已确认收到 · 执行状态点位未配置",
+                    2: "PLC 手动动作完成",
+                    3: f"PLC 手动动作拒绝 · {self._fault_text(snap)}",
+                }
                 self._notice(f"手动序号 {sequence} · {messages.get(status, 'PLC 未确认手动动作')}")
 
     @staticmethod

@@ -43,13 +43,13 @@ class FinsPlcDriverTests(unittest.TestCase):
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
             udp = self._bind(socket_factory)
             snap = self.driver.read_snapshot()
-            udp.send.assert_called_once_with(bytes.fromhex("80 00 02 00 07 00 00 0A 00 01 01 01 82 0D AE 00 00 1A"))
+            udp.send.assert_called_once_with(bytes.fromhex("80 00 02 00 07 00 00 0A 00 01 01 01 82 0D AE 00 00 1D"))
             self.assertEqual((snap.step_state, snap.actual_rpm, snap.iter_count), (30, -1800.0, 2))
             self.assertEqual((snap.auto_start_ack_seq, snap.measure_req_seq, snap.measure_ack_seq), (22, 37, 35))
             self.assertTrue(snap.can_measure)
             self.assertIsNone(snap.error_code)
-            self.assertIsNone(snap.manual_cmd_seq)
-            self.assertIsNone(snap.mode_request)
+            self.assertEqual((snap.manual_cmd_seq, snap.manual_ack_seq, snap.mode_request), (0, 0, 0))
+            self.assertIsNone(snap.manual_cmd_status)
 
             udp.send.reset_mock()
             self.driver.send_heartbeat(snap.heartbeat)
@@ -85,6 +85,7 @@ class FinsPlcDriverTests(unittest.TestCase):
             self.assertFalse(self.driver.is_connected)
 
     def test_manual_requires_optional_mapping_and_sends_one_nonzero_command(self):
+        self.config["addresses"]["pc_manual_drag_cmd"] = None
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
             udp = self._bind(socket_factory)
             self.driver.read_snapshot()
