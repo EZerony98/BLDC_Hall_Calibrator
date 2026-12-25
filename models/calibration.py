@@ -239,9 +239,6 @@ class ManualAction(Enum):
     MOTOR_CLAMP = "pc_manual_motor_clamp_cmd"
     MAGNET_CLAMP = "pc_manual_magnet_clamp_cmd"
 
-    def needs_zero_speed(self, command: int) -> bool:
-        return self is ManualAction.MAGNET_CLAMP or (self is ManualAction.MOTOR_CLAMP and command == 2)
-
 
 @dataclass(frozen=True)
 class PlcSnapshot:
@@ -316,15 +313,12 @@ class PlcSnapshot:
             return "模式切换需等待工位空闲且 PLC 确认轴零速"
         return ""
 
-    def manual_block_reason(self, action: ManualAction, command: int) -> str:
+    @property
+    def manual_block_reason(self) -> str:
         if self.manual_cmd_seq is None:
             return "手动命令、请求序号或确认序号的现场 DM 尚未配齐"
         if self.mode != PlcMode.MANUAL:
             return f"PLC 当前处于{self.mode_name}模式，请选择手动模式"
-        if action.needs_zero_speed(command) and not self.status_word & PlcStatus.ZERO_SPEED:
-            return "PLC 未确认轴零速（D3527 bit 7）"
-        if self.faulted and (action, command) != (ManualAction.DRAG, 2):
-            return f"PLC 工装故障，故障码 {self.error_code}" if self.error_code else "PLC 处于故障步序"
         return ""
 
     @property

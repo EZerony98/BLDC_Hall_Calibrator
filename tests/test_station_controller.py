@@ -133,18 +133,15 @@ class StationHandshakeTests(unittest.TestCase):
         self.assertIsNone(results[0]["rpm_mech"])
         self.assertIn("T7", results[0]["ng_reason"])
 
-    def test_manual_actions_require_manual_mode_mapped_points_and_zero_speed_for_release(self):
+    def test_manual_actions_require_mapped_points_and_leave_fixture_checks_to_plc(self):
         hand = replace(self.idle, mode=PlcMode.MANUAL)
         self.worker.request_manual(ManualAction.DRAG, 1, self.recipe)
         self._poll(hand)
         self.plc.send_manual.assert_not_called()
         hand = replace(hand, manual_cmd_seq=40, manual_ack_seq=41, manual_cmd_status=0, mode_request=0)
         self.worker.request_manual(ManualAction.MOTOR_CLAMP, 2, self.recipe)
-        self._poll(replace(hand, status_word=PlcStatus.DRAG_RUNNING))
-        self.plc.send_manual.assert_not_called()
-        self.worker.request_manual(ManualAction.DRAG, 1, self.recipe)
-        self._poll(hand)
-        self.plc.send_manual.assert_called_once_with(ManualAction.DRAG, 1, 42, self.recipe)
+        self._poll(replace(hand, status_word=PlcStatus.DRAG_RUNNING, error_code=7))
+        self.plc.send_manual.assert_called_once_with(ManualAction.MOTOR_CLAMP, 2, 42, self.recipe)
         hand = replace(hand, manual_cmd_seq=42, manual_ack_seq=42, manual_cmd_status=2)
         self.worker.request_mode(PlcMode.AUTO)
         self._poll(hand)

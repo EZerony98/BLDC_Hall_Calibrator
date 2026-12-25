@@ -377,7 +377,7 @@ class StationCoordinatorWorker(QThread):
         self._notice("已请求切换模式，等待 PLC 确认")
 
     def _manual_action(self, snap: PlcSnapshot, action: ManualAction, command: int, recipe: MotorRecipe) -> None:
-        reason = snap.manual_block_reason(action, command)
+        reason = snap.manual_block_reason
         if self._cycle or self._capture or self._mode_pending:
             reason = "已有测试或模式切换正在处理"
         elif self._manual_pending and (action, command) != (ManualAction.DRAG, 2):

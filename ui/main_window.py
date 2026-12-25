@@ -501,7 +501,7 @@ class MainCalibratorWindow(QMainWindow):
     @Slot(object, int)
     def _request_plc_manual(self, action: ManualAction, command: int) -> None:
         name = self.plc_controls.manual_buttons[action, command].text()
-        reason = self._plc_connection_block() or self._plc_snapshot.manual_block_reason(action, command)
+        reason = self._plc_connection_block() or self._plc_snapshot.manual_block_reason
         if not reason and (self._station_busy or self._station_start_pending):
             reason = "自动测试正在处理"
         if not reason and self._plc_aux_pending and (action, command) != (ManualAction.DRAG, 2):
