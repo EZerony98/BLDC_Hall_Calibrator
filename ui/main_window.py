@@ -3,7 +3,7 @@
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Slot
+from PySide6.QtCore import QSize, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMainWindow,
     QMessageBox, QPushButton, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
@@ -58,8 +58,9 @@ class MainCalibratorWindow(QMainWindow):
         self._single_requested = False
 
         self.setWindowTitle("BLDC 霍尔磁钢标定上位机")
-        self.resize(1320, 870)
-        self.setMinimumSize(1000, 690)
+        self.setMinimumSize(1000, 560)
+        available = self.screen().availableSize() - QSize(12, 40)
+        self.resize(QSize(1320, 870).boundedTo(available))
         self.setStyleSheet(ACQUISITION_QSS)
         self.prod_view.setStyleSheet(INDUSTRIAL_DARK_QSS)
         self.rd_view.setStyleSheet(INDUSTRIAL_DARK_QSS)

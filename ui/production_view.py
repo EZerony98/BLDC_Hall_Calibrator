@@ -20,8 +20,11 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLayout,
     QMessageBox,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -60,24 +63,39 @@ class ProductionOperatorView(QWidget):
         left_lay.setContentsMargins(12, 10, 12, 10)
 
         hdr_lay = QHBoxLayout()
-        lbl_title = QLabel("Clarke-Park 同步相量雷达盘")
+        lbl_title = self._wrapped_label("Clarke-Park 同步相量雷达盘")
         lbl_title.setStyleSheet("font-size: 15px; font-weight: bold; color: #38bdf8;")
-        self.lbl_plc_step = QLabel("手动反拖 · T7 实测")
+        self.lbl_plc_step = self._wrapped_label("手动反拖 · T7 实测")
+        self.lbl_plc_step.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.lbl_plc_step.setStyleSheet("font-size: 13px; font-weight: bold; color: #94a3b8;")
-        hdr_lay.addWidget(lbl_title)
-        hdr_lay.addStretch()
+        hdr_lay.addWidget(lbl_title, stretch=1)
         hdr_lay.addWidget(self.lbl_plc_step)
         left_lay.addLayout(hdr_lay)
 
         self.radar = ClarkeParkRadarWidget()
+        self.radar.setMinimumSize(300, 260)
         left_lay.addWidget(self.radar, stretch=1)
-
 
         root_lay.addWidget(left_card, stretch=54)
 
         # ── 右栏 (占 46%): 巨型 PASS/NG 横幅 + 双核心读数 + 扫码联锁 + 过站记录 ──
-        right_lay = QVBoxLayout()
+        results_scroll = QScrollArea()
+        results_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        results_scroll.setWidgetResizable(True)
+        results_scroll.verticalScrollBar().setStyleSheet("""
+            QScrollBar:vertical { width: 10px; background: #0b1018; margin-left: 2px; }
+            QScrollBar::handle:vertical { background: #475569; border-radius: 4px; min-height: 24px; }
+            QScrollBar::handle:vertical:hover { background: #64748b; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }
+        """)
+        right_panel = QWidget()
+        right_lay = QVBoxLayout(right_panel)
+        right_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.setSpacing(10)
+        right_lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
+        results_scroll.setWidget(right_panel)
+        root_lay.addWidget(results_scroll, stretch=46)
 
         # 1. 判定横幅与双核心大字卡
         judge_card = QFrame()
@@ -86,10 +104,9 @@ class ProductionOperatorView(QWidget):
         j_lay.setContentsMargins(14, 12, 14, 12)
         j_lay.setSpacing(10)
 
-        self.lbl_banner = QLabel("请输入或扫描电机 SN")
+        self.lbl_banner = self._wrapped_label("请输入或扫描电机 SN")
         self.lbl_banner.setAlignment(Qt.AlignCenter)
         self.lbl_banner.setTextFormat(Qt.TextFormat.PlainText)
-        self.lbl_banner.setWordWrap(True)
         self.lbl_banner.setMinimumHeight(52)
         self.lbl_banner.setStyleSheet(
             "background-color: #1e293b; color: #f8fafc; font-size: 20px; font-weight: 900; border-radius: 8px;"
@@ -98,28 +115,32 @@ class ProductionOperatorView(QWidget):
 
         num_grid = QGridLayout()
         num_grid.setSpacing(10)
+        num_grid.setColumnStretch(0, 1)
+        num_grid.setColumnStretch(1, 1)
 
         box_d = QFrame()
         box_d.setObjectName("SubBox")
         bd_lay = QVBoxLayout(box_d)
-        lbl_dk = QLabel("残余电角度偏差 Δθ")
+        bd_lay.setContentsMargins(8, 8, 8, 8)
+        lbl_dk = self._wrapped_label("残余电角度偏差 Δθ")
         lbl_dk.setAlignment(Qt.AlignCenter)
         lbl_dk.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.lbl_val_delta = QLabel("--.--°")
         self.lbl_val_delta.setAlignment(Qt.AlignCenter)
-        self.lbl_val_delta.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #f59e0b;")
+        self._set_angle_color(self.lbl_val_delta, "#f59e0b")
         bd_lay.addWidget(lbl_dk)
         bd_lay.addWidget(self.lbl_val_delta)
 
         box_p = QFrame()
         box_p.setObjectName("SubBox")
         bp_lay = QVBoxLayout(box_p)
-        lbl_pk = QLabel("Clarke-Park 同步相量角")
+        bp_lay.setContentsMargins(8, 8, 8, 8)
+        lbl_pk = self._wrapped_label("Clarke-Park 同步相量角")
         lbl_pk.setAlignment(Qt.AlignCenter)
         lbl_pk.setStyleSheet("color: #94a3b8; font-size: 12px;")
         self.lbl_val_park = QLabel("--.--°")
         self.lbl_val_park.setAlignment(Qt.AlignCenter)
-        self.lbl_val_park.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #38bdf8;")
+        self._set_angle_color(self.lbl_val_park, "#38bdf8")
         bp_lay.addWidget(lbl_pk)
         bp_lay.addWidget(self.lbl_val_park)
 
@@ -127,7 +148,7 @@ class ProductionOperatorView(QWidget):
         num_grid.addWidget(box_p, 0, 1)
         j_lay.addLayout(num_grid)
 
-        self.lbl_iter_trail = QLabel("闭环分度轨迹: 尚未开始")
+        self.lbl_iter_trail = self._wrapped_label("闭环分度轨迹: 尚未开始")
         self.lbl_iter_trail.setStyleSheet(
             "background-color: #0d1420; color: #cbd5e1; padding: 8px 10px; border-radius: 6px; font-weight: bold;"
         )
@@ -154,7 +175,7 @@ class ProductionOperatorView(QWidget):
         self.led_duty = self._make_led("磁钢占空比: 待检")
         self.led_sym = self._make_led("120°对称度: 待检")
         for w_led in (self.led_bemf, self.led_seq, self.led_duty, self.led_sym):
-            led_row.addWidget(w_led)
+            led_row.addWidget(w_led, stretch=1)
         s_lay.addLayout(led_row)
         right_lay.addWidget(scan_card)
 
@@ -165,8 +186,7 @@ class ProductionOperatorView(QWidget):
         r_lay.setContentsMargins(14, 10, 14, 10)
 
         kpi_row = QHBoxLayout()
-        self.lbl_kpi = QLabel("当班统计: 总计 0 台  |  合格 0 台  |  直通率 --%  |  平均调角 -- 次")
-        self.lbl_kpi.setWordWrap(True)
+        self.lbl_kpi = self._wrapped_label("当班统计: 总计 0 台  |  合格 0 台  |  直通率 --%  |  平均调角 -- 次")
         self.lbl_kpi.setStyleSheet("font-weight: bold; color: #10b981;")
         btn_csv = QPushButton("📥 导出当班 CSV")
         btn_csv.setObjectName("BtnSecondary")
@@ -180,17 +200,29 @@ class ProductionOperatorView(QWidget):
         self.tbl_records.setHorizontalHeaderLabels(
             ["电机 SN", "机型", "初测角", "终测相量角", "调角次数", "结果", "来源"]
         )
-        self.tbl_records.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        header = self.tbl_records.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setStretchLastSection(True)
         self.tbl_records.setEditTriggers(QTableWidget.NoEditTriggers)
         r_lay.addWidget(self.tbl_records, stretch=1)
 
         right_lay.addWidget(rec_card, stretch=1)
-        root_lay.addLayout(right_lay, stretch=46)
 
         self.radar.update_state(self.recipe, None, [])
 
+    @staticmethod
+    def _wrapped_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setWordWrap(True)
+        label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        return label
+
+    @staticmethod
+    def _set_angle_color(label: QLabel, color: str) -> None:
+        label.setStyleSheet(f"font-family: Consolas; font-size: 34px; font-weight: 900; color: {color};")
+
     def _make_led(self, text: str) -> QLabel:
-        lbl = QLabel(text)
+        lbl = self._wrapped_label(text)
         lbl.setAlignment(Qt.AlignCenter)
         lbl.setStyleSheet(
             "background-color: #1c2738; color: #94a3b8; border-radius: 5px; padding: 5px 6px; font-size: 12px; font-weight: bold;"
@@ -228,8 +260,8 @@ class ProductionOperatorView(QWidget):
         self.radar.update_state(self.recipe, None, [])
         self.lbl_val_delta.setText("—")
         self.lbl_val_park.setText("—")
-        self.lbl_val_delta.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #f59e0b;")
-        self.lbl_val_park.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #38bdf8;")
+        self._set_angle_color(self.lbl_val_delta, "#f59e0b")
+        self._set_angle_color(self.lbl_val_park, "#38bdf8")
         self._set_led_state(self.led_bemf, "三相反电势", None)
         self.led_bemf.setToolTip("")
         self._set_led_state(self.led_seq, "霍尔相序", None)
@@ -323,14 +355,14 @@ class ProductionOperatorView(QWidget):
             self.lbl_banner.setStyleSheet(
                 "background-color: #10b981; color: #022c22; font-size: 20px; font-weight: 900; border-radius: 8px;"
             )
-            self.lbl_val_delta.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #10b981;")
-            self.lbl_val_park.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #10b981;")
+            self._set_angle_color(self.lbl_val_delta, "#10b981")
+            self._set_angle_color(self.lbl_val_park, "#10b981")
         else:
             self.lbl_banner.setText(f"✘ NG 拦截 — {msg}")
             self.lbl_banner.setStyleSheet(
                 "background-color: #ef4444; color: #ffffff; font-size: 18px; font-weight: 900; border-radius: 8px;"
             )
-            self.lbl_val_delta.setStyleSheet("font-family: Consolas; font-size: 40px; font-weight: 900; color: #ef4444;")
+            self._set_angle_color(self.lbl_val_delta, "#ef4444")
 
         self.refresh_records_and_kpi()
 

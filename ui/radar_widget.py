@@ -52,7 +52,7 @@ class ClarkeParkRadarWidget(QWidget):
 
         cx = w * 0.5
         cy = h * 0.52
-        radius = min(w, h) * 0.40
+        radius = min(w * 0.40, h * 0.40, cy - 49, h - cy - 46)
 
         target_deg = self.recipe.target_angle_deg if self.recipe else 2.02
         tol_deg = self.recipe.pass_tolerance_deg if self.recipe else 0.25
@@ -96,7 +96,8 @@ class ClarkeParkRadarWidget(QWidget):
             p.setPen(QPen(col, 2.8 if half_step == 0 else (1.8 if is_int else 1.0)))
             p.drawLine(p1, p2)
 
-            if is_int and abs(deg) <= 6:
+            show_label = is_int and (radius >= 125 or half_step % 4 == 0)
+            if show_label:
                 r_txt = radius + (37 if half_step == 0 else 21)
                 tx = cx + r_txt * math.cos(rad)
                 ty = cy + r_txt * math.sin(rad)
@@ -205,16 +206,17 @@ class ClarkeParkRadarWidget(QWidget):
 
         # 底部状态摘要
         p.setFont(QFont("Microsoft YaHei", 10, QFont.Bold))
+        angle_summary = f"Clarke-Park 相量角: {self.result.park_angle_deg:+.2f}°  |  转速: {self.result.rpm_mech:.0f} RPM"
+        error_summary = f"残余电角 Δθ: {self.result.delta_elec_deg:+.2f}° (公差 ±{tol_deg:.2f}°)"
+        metrics = p.fontMetrics()
+        one_line = metrics.horizontalAdvance(angle_summary) + metrics.horizontalAdvance(error_summary) + 48 <= w
+        line_height = metrics.height() + 2
+        footer = QRectF(12, h - 8 - line_height, w - 24, line_height)
         p.setPen(QColor("#cbd5e1"))
         p.drawText(
-            QRectF(18, h - 32, w * 0.55, 24),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            f"Clarke-Park 相量角: {self.result.park_angle_deg:+.2f}°  |  转速: {self.result.rpm_mech:.0f} RPM",
+            footer if one_line else footer.translated(0, -line_height),
+            Qt.AlignLeft | Qt.AlignVCenter, angle_summary,
         )
         p.setPen(needle_col)
-        p.drawText(
-            QRectF(w * 0.45, h - 32, w * 0.55 - 18, 24),
-            Qt.AlignRight | Qt.AlignVCenter,
-            f"残余电角 Δθ: {self.result.delta_elec_deg:+.2f}° (公差 ±{tol_deg:.2f}°)",
-        )
+        p.drawText(footer, (Qt.AlignRight if one_line else Qt.AlignLeft) | Qt.AlignVCenter, error_summary)
         p.end()
