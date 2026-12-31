@@ -18,6 +18,7 @@
   },
   "omron_plc": {
     "enabled": true,
+    "manual_mech_enabled": false,
     "ip_address": "192.168.250.1",
     "poll_interval_ms": 50,
     "transport": "udp",
@@ -47,6 +48,8 @@
       "pc_manual_drag_cmd": "D3531",
       "pc_manual_motor_clamp_cmd": "D3532",
       "pc_manual_magnet_clamp_cmd": "D3533",
+      "pc_manual_mech_cmd": "D3535",
+      "pc_manual_mech_deg": "D3536-3537",
       "pc_manual_cmd_seq": "D3529",
       "plc_manual_ack_seq": "D3528",
       "plc_manual_cmd_status": null,

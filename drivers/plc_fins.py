@@ -9,7 +9,7 @@ from ipaddress import AddressValueError, IPv4Address
 from typing import Callable, Dict, Optional, Union
 
 from drivers.base_device import BaseDevice, DeviceConnectionError
-from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStatus
+from models.calibration import MANUAL_SERVO_MAX_ANGLE_DEG, ManualAction, MotorRecipe, PlcMode, PlcSnapshot, PlcStatus
 
 
 class FinsProtocolError(DeviceConnectionError):
@@ -52,15 +52,17 @@ class FinsPlcDriver(BaseDevice):
         "pc_measure_result_seq": "uint",
         "pc_mode_request": "int",
         **{action.value: "uint" for action in ManualAction},
+        "pc_manual_mech_deg": "real",
         "pc_manual_cmd_seq": "uint",
         "plc_manual_ack_seq": "uint",
         "plc_manual_cmd_status": "uint",
     }
     MANUAL_POINTS = {
-        *(action.value for action in ManualAction),
+        *(action.value for action in ManualAction if action is not ManualAction.SERVO_INDEX),
         "pc_manual_cmd_seq", "plc_manual_ack_seq",
     }
-    OPTIONAL_POINTS = {"plc_error_code", "pc_mode_request", "plc_manual_cmd_status"} | MANUAL_POINTS
+    MANUAL_INDEX_POINTS = {ManualAction.SERVO_INDEX.value, "pc_manual_mech_deg"}
+    OPTIONAL_POINTS = {"plc_error_code", "pc_mode_request", "plc_manual_cmd_status"} | MANUAL_POINTS | MANUAL_INDEX_POINTS
     SNAPSHOT_FIELDS = {
         "plc_step_state": "step_state",
         "plc_actual_rpm": "actual_rpm",
@@ -170,12 +172,26 @@ class FinsPlcDriver(BaseDevice):
     def request_mode(self, mode: PlcMode) -> None:
         self._write_values({"pc_mode_request": mode})
 
-    def send_manual(self, action: ManualAction, command: int, sequence: int, recipe: MotorRecipe) -> None:
+    def send_manual(
+        self, action: ManualAction, command: int, sequence: int, recipe: MotorRecipe,
+        *, angle_deg: Optional[float] = None,
+    ) -> None:
         if not self.MANUAL_POINTS.issubset(self._points):
             raise ValueError("请配置手动动作的现场 DM 地址")
+        index_enabled = self.config.get("manual_mech_enabled") is True
+        index_ready = index_enabled and self.MANUAL_INDEX_POINTS.issubset(self._points)
+        if action is ManualAction.SERVO_INDEX:
+            if not index_enabled:
+                raise ValueError("PLC 转角程序更新后请启用 manual_mech_enabled")
+            if not index_ready:
+                raise ValueError("请配置手动伺服转角命令和角度的现场 DM 地址")
+            if command != 1 or angle_deg is None or not 0 < abs(angle_deg) <= MANUAL_SERVO_MAX_ANGLE_DEG:
+                raise ValueError("手动伺服转角须为非零的相对机械角，范围 ±360°")
+            self._write_values({"pc_manual_mech_deg": angle_deg})
         if action is ManualAction.DRAG and command == 1:
             self._write_recipe(recipe)
-        self._write_values({item.value: command if item is action else 0 for item in ManualAction})
+        self._write_values({item.value: command if item is action else 0 for item in ManualAction
+                            if item is not ManualAction.SERVO_INDEX or index_ready})
         self._write_values({"pc_manual_cmd_seq": sequence})
 
     def _write_recipe(self, recipe: MotorRecipe) -> None:

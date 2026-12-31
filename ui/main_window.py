@@ -2,6 +2,7 @@
 
 import time
 from pathlib import Path
+from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, QTimer, Slot
 from PySide6.QtWidgets import (
@@ -10,9 +11,9 @@ from PySide6.QtWidgets import (
 )
 
 from models.acquisition import AcquisitionReading
-from models.calibration import ManualAction, MotorRecipe, PlcMode, PlcSnapshot
+from models.calibration import MANUAL_SERVO_MAX_ANGLE_DEG, ManualAction, MotorRecipe, PlcMode, PlcSnapshot
 from services.acquisition_service import combine_bidirectional_measurements
-from services.config_service import ConfigAndRecipeManager
+from services.config_service import MAX_AUTO_TEST_TIMEOUT_S, ConfigAndRecipeManager
 from services.database import CalibrationDatabase
 from ui.analysis_theme import INDUSTRIAL_DARK_QSS
 from ui.capture_view import CaptureView
@@ -121,10 +122,13 @@ class MainCalibratorWindow(QMainWindow):
 
         self.plc_controls = PlcControls(self)
         self.plc_controls.setVisible(plc_enabled)
+        self.plc_controls.set_test_timeout(self.cfg_mgr.auto_test_timeout_s)
         self.plc_controls.start_requested.connect(self._start_plc_test)
         self.plc_controls.stop_requested.connect(self._stop_plc_test)
+        self.plc_controls.test_timeout_requested.connect(self._set_test_timeout)
         self.plc_controls.mode_requested.connect(self._request_plc_mode)
         self.plc_controls.manual_requested.connect(self._request_plc_manual)
+        self.plc_controls.manual_index_requested.connect(self._request_plc_index)
         column.addWidget(self.plc_controls)
 
         self.status = QLabel("手动反拖 · 可直接查看波形，确认 SN 后可保存实测记录")
@@ -403,6 +407,7 @@ class MainCalibratorWindow(QMainWindow):
         worker.start_request_handled.connect(self._on_station_start_handled)
         worker.reading_ready.connect(self._on_station_reading)
         worker.cycle_finished.connect(self._on_station_cycle_finished)
+        worker.test_timed_out.connect(self._on_station_test_timeout)
         worker.message_ready.connect(self._on_plc_message)
         worker.traffic_logged.connect(self.system_log.record)
         worker.finished.connect(self._on_plc_finished)
@@ -452,7 +457,7 @@ class MainCalibratorWindow(QMainWindow):
         if reason:
             self._reject_plc("开始自动测试", reason)
             return
-        if not self._plc_worker.request_start(self.active_recipe, self._confirmed_sn):
+        if not self._plc_worker.request_start(self.active_recipe, self._confirmed_sn, self.cfg_mgr.auto_test_timeout_s):
             self._reject_plc("开始自动测试", "已有指令等待下发")
             return
         self._latest_reading = None
@@ -468,6 +473,29 @@ class MainCalibratorWindow(QMainWindow):
     def _on_station_start_handled(self) -> None:
         self._station_start_pending = False
         self._refresh_controls()
+
+    @Slot(str)
+    def _on_station_test_timeout(self, message: str) -> None:
+        self._latest_reading = None
+        self.prod_view.clear_measurement(message)
+        self._refresh_controls()
+
+    @Slot()
+    def _set_test_timeout(self) -> None:
+        seconds, accepted = QInputDialog.getInt(
+            self, "自动测试时限", "整轮自动测试最长用时（秒，0 为不限时，下轮生效）",
+            self.cfg_mgr.auto_test_timeout_s, 0, MAX_AUTO_TEST_TIMEOUT_S,
+        )
+        if not accepted:
+            return
+        try:
+            self.cfg_mgr.save_auto_test_timeout(seconds)
+        except (OSError, ValueError) as error:
+            QMessageBox.warning(self, "自动测试时限", f"设置保存失败：{error}")
+            return
+        self.plc_controls.set_test_timeout(seconds)
+        limit = f"{seconds} 秒" if seconds else "不限时"
+        self._on_plc_message(f"自动测试时限已设置为 {limit} · 下轮生效")
 
     @Slot()
     def _stop_plc_test(self) -> None:
@@ -499,18 +527,43 @@ class MainCalibratorWindow(QMainWindow):
         self._on_plc_message(f"{command}已排队")
         self._refresh_controls()
 
-    @Slot(object, int)
-    def _request_plc_manual(self, action: ManualAction, command: int) -> None:
-        name = self.plc_controls.manual_buttons[action, command].text()
+    def _plc_manual_block(self, action: ManualAction, command: int) -> str:
         reason = self._plc_connection_block() or self._plc_snapshot.manual_block_reason
         if not reason and (self._station_busy or self._station_start_pending):
-            reason = "自动测试正在处理"
+            return "自动测试正在处理"
         if not reason and self._plc_aux_pending and (action, command) != (ManualAction.DRAG, 2):
-            reason = "上一条动作正在等待反馈"
+            return "上一条动作正在等待反馈"
+        return reason
+
+    @Slot()
+    def _request_plc_index(self) -> None:
+        action = ManualAction.SERVO_INDEX
+        name = self.plc_controls.manual_index_button.text()
+        reason = self._plc_manual_block(action, 1)
+        if not reason and self.cfg_mgr.settings["omron_plc"].get("manual_mech_enabled") is not True:
+            reason = "PLC 转角程序更新后请启用 manual_mech_enabled"
         if reason:
             self._reject_plc(name, reason)
             return
-        if not self._plc_worker.request_manual(action, command, self.active_recipe):
+        angle_deg, accepted = QInputDialog.getDouble(
+            self, name, "相对机械角（°，从伺服输出轴端看，正为顺时针）", 0.0,
+            -MANUAL_SERVO_MAX_ANGLE_DEG, MANUAL_SERVO_MAX_ANGLE_DEG, 3,
+        )
+        if not accepted:
+            return
+        if angle_deg == 0:
+            self._reject_plc(name, "请输入非零的机械角度")
+            return
+        self._request_plc_manual(action, 1, angle_deg=angle_deg)
+
+    @Slot(object, int)
+    def _request_plc_manual(self, action: ManualAction, command: int, *, angle_deg: Optional[float] = None) -> None:
+        name = self.plc_controls.manual_buttons[action, command].text()
+        reason = self._plc_manual_block(action, command)
+        if reason:
+            self._reject_plc(name, reason)
+            return
+        if not self._plc_worker.request_manual(action, command, self.active_recipe, angle_deg=angle_deg):
             self._reject_plc(name, "已有指令等待下发")
             return
         self._plc_aux_pending = True

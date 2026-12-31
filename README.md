@@ -48,6 +48,12 @@
 
 PLC 操作按钮可点击。自动测试按 SN、点位和 PLC 状态检查启动条件。手动模式下，上位机发送反拖和夹具动作请求，由 PLC 根据工装状态判断是否执行。工具栏的「系统日志」可查看当前会话的 FINS 收发、DM 数据、PLC 状态和确认序号。勾选「显示轮询和心跳」可查看这两类报文。
 
+「测试时限」设置从上位机下发自动启动到整轮结束的最长用时，单位为秒。`0` 为不限时。设置保存在 `config/process.json`，从下一轮自动测试生效。到时由上位机通过 D3512 请求停止，等待 PLC 停止反馈，超时测量不生成过站结果。
+
+手动伺服转角用 D3535（`pc_manual_mech_cmd`，UINT，0 空闲、1 执行）和 D3536–D3537（`pc_manual_mech_deg`，带符号 REAL，单位 °）。原 D3534 角度点停用。角度以当前位置为基准，范围 ±360°。从伺服输出轴端朝机身看，正角为顺时针，负角为逆时针，PLC 按实际轴正方向换算。REAL 字序沿用 `low_high`。例如输入 `-2.5` 就下发 `-2.5°`，正负方向共用命令 `1`。
+
+上位机先写角度和命令，最后更新 D3529。PLC 按新序号处理一次，使用 D3528 确认，并在手动模式按工装联锁和轴限位决定是否执行。PLC 更新并确认 D3536–D3537 已分配后，将 `config/devices.json` 中 `omron_plc.manual_mech_enabled` 设为 `true` 并重启上位机。
+
 FINS/UDP 默认使用 `192.168.250.1:9600`，节点号留空时从通讯所用 PC 和 PLC 的 IPv4 末段取值。如现场采用指定节点号，在设备配置里填入。`real_word_order` 沿用 `low_high`，现场可按 PLC REAL 字序修改。调角极性在 `config/process.json` 配置。反拖方向字用 1 表示 CW、−1 表示 CCW，`plc_drag_direction` 可指定与采集相序独立的 PLC 方向。[欧姆龙 FINS/UDP 手册](https://www.ia.omron.com/sysmac/data/pdf/w506-e1-31_nx_nx1p_nj.pdf#page=175)
 
 ## 启动与自检

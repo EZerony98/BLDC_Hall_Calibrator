@@ -234,10 +234,14 @@ class PlcStatus(IntFlag):
     AUTO_RUNNING = 1 << 13
 
 
+MANUAL_SERVO_MAX_ANGLE_DEG = 360.0
+
+
 class ManualAction(Enum):
     DRAG = "pc_manual_drag_cmd"
     MOTOR_CLAMP = "pc_manual_motor_clamp_cmd"
     MAGNET_CLAMP = "pc_manual_magnet_clamp_cmd"
+    SERVO_INDEX = "pc_manual_mech_cmd"
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -104,6 +104,28 @@ class StationHandshakeTests(unittest.TestCase):
         self.plc.stop_auto.assert_called_with(False)
         self.plc.send_decision.assert_not_called()
         self.assertEqual(self.plc.send_heartbeat.call_count, 5)
+        self.assertEqual(self.db.fetch_recent_records(), [])
+
+    def test_test_timeout_stops_plc_and_discards_a_late_capture(self):
+        first = replace(self.steady, measure_req_seq=18)
+        with patch("workers.station_controller.time.monotonic", return_value=10.0) as clock:
+            self.assertTrue(self.worker.request_start(self.recipe, "TEST-SN", timeout_s=20))
+            self._poll(self.idle)
+            self._poll(self.steady)
+            clock.return_value = 29.9
+            self._poll(first)
+            self.plc.stop_auto.assert_not_called()
+
+            clock.return_value = 30.0
+            self.captures[-1].set_result(self._reading(2.02, True))
+            self._poll(first)
+            self.plc.stop_auto.assert_called_once_with(True)
+            self.assertIn("自动测试超时（20 秒）", self.worker._last_notice)
+            stopped = replace(self.idle, auto_stop_req=1, status_word=PlcStatus.ZERO_SPEED)
+            self._poll(stopped)
+
+        self.plc.send_decision.assert_not_called()
+        self.plc.stop_auto.assert_called_with(False)
         self.assertEqual(self.db.fetch_recent_records(), [])
 
     def test_link_loss_aborts_local_cycle_and_does_not_replay_start_or_result(self):

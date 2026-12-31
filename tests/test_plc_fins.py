@@ -95,7 +95,8 @@ class FinsPlcDriverTests(unittest.TestCase):
             self.driver.disconnect()
 
             for index, name in enumerate((
-                *(action.value for action in ManualAction), "pc_manual_cmd_seq", "plc_manual_ack_seq",
+                "pc_manual_drag_cmd", "pc_manual_motor_clamp_cmd", "pc_manual_magnet_clamp_cmd",
+                "pc_manual_cmd_seq", "plc_manual_ack_seq",
                 "plc_manual_cmd_status", "pc_mode_request", "plc_error_code",
             )):
                 self.config["addresses"][name] = f"D{3600 + index}"
@@ -105,6 +106,35 @@ class FinsPlcDriverTests(unittest.TestCase):
             self.driver.send_manual(ManualAction.MAGNET_CLAMP, 1, 51, MotorRecipe())
             self.driver.request_mode(PlcMode.MANUAL)
             self.assertEqual(self._writes(udp), [(3600, (0, 0, 1)), (3603, (51,)), (3606, (1,))])
+
+    def test_manual_index_waits_until_plc_upgrade_is_enabled(self):
+        with patch("drivers.plc_fins.socket.socket") as socket_factory:
+            udp = self._bind(socket_factory)
+            self.driver.read_snapshot()
+            with self.assertRaisesRegex(ValueError, "manual_mech_enabled"):
+                self.driver.send_manual(ManualAction.SERVO_INDEX, 1, 51, MotorRecipe(), angle_deg=-2.5)
+            self.assertEqual(self._writes(udp), [])
+            self.driver.send_manual(ManualAction.MOTOR_CLAMP, 1, 51, MotorRecipe())
+            self.assertEqual(self._writes(udp), [(3531, (0, 1, 0)), (3529, (51,))])
+
+    def test_manual_index_sends_signed_real_then_trigger_and_commits_once(self):
+        self.config["manual_mech_enabled"] = True
+        with patch("drivers.plc_fins.socket.socket") as socket_factory:
+            udp = self._bind(socket_factory)
+            self.driver.read_snapshot()
+            for invalid in (0.0, 360.001, -360.001, float("nan")):
+                with self.subTest(angle=invalid), self.assertRaisesRegex(ValueError, "相对机械角"):
+                    self.driver.send_manual(ManualAction.SERVO_INDEX, 1, 51, MotorRecipe(), angle_deg=invalid)
+            self.assertEqual(self._writes(udp), [])
+
+            self.driver.send_manual(ManualAction.SERVO_INDEX, 1, 51, MotorRecipe(), angle_deg=2.5)
+            self.driver.send_manual(ManualAction.SERVO_INDEX, 1, 52, MotorRecipe(), angle_deg=-2.125)
+            self.driver.send_manual(ManualAction.MOTOR_CLAMP, 1, 53, MotorRecipe())
+            self.assertEqual(self._writes(udp), [
+                (3536, (0, 0x4020)), (3531, (0, 0, 0)), (3535, (1,)), (3529, (51,)),
+                (3536, (0, 0xC008)), (3531, (0, 0, 0)), (3535, (1,)), (3529, (52,)),
+                (3531, (0, 1, 0)), (3535, (0,)), (3529, (53,)),
+            ])
 
     def test_defaults_to_ipv4_host_octets_when_nodes_are_unspecified(self):
         self.config.update(source_node=None, destination_node=None)

@@ -40,6 +40,8 @@ class _Cycle:
     last_measure_seq: int
     start_deadline: float
     compensator: SpringbackCompensator
+    test_timeout_s: int = 0
+    test_deadline: Optional[float] = None
     initial_angle: Optional[float] = None
     started: bool = False
     ran: bool = False
@@ -59,6 +61,7 @@ class StationCoordinatorWorker(QThread):
     snapshot_ready = Signal(object, bool, bool)
     reading_ready = Signal(object, list)
     cycle_finished = Signal(str, str, object, list)
+    test_timed_out = Signal(str)
     message_ready = Signal(str)
     traffic_logged = Signal(str, str, bool)
     start_request_handled = Signal()
@@ -83,8 +86,8 @@ class StationCoordinatorWorker(QThread):
         self._last = PlcSnapshot()
         self._last_notice = ""
 
-    def request_start(self, recipe: MotorRecipe, serial: str) -> bool:
-        return self._enqueue("start", recipe, serial)
+    def request_start(self, recipe: MotorRecipe, serial: str, timeout_s: int = 0) -> bool:
+        return self._enqueue("start", recipe, serial, timeout_s)
 
     def request_auto_stop(self) -> None:
         self._request_stop.set()
@@ -92,8 +95,10 @@ class StationCoordinatorWorker(QThread):
     def request_mode(self, mode: PlcMode) -> bool:
         return self._enqueue("mode", mode)
 
-    def request_manual(self, action: ManualAction, command: int, recipe: MotorRecipe) -> bool:
-        return self._enqueue("manual", action, command, recipe)
+    def request_manual(
+        self, action: ManualAction, command: int, recipe: MotorRecipe, *, angle_deg: Optional[float] = None,
+    ) -> bool:
+        return self._enqueue("manual", action, command, recipe, angle_deg)
 
     def stop(self) -> None:
         self._closing.set()
@@ -194,14 +199,21 @@ class StationCoordinatorWorker(QThread):
         self._notice(f"PLC 通讯中断 · {error}")
 
     def _service_stop(self, snap: PlcSnapshot) -> bool:
-        if not (self._stopping or snap.auto_stop_req):
+        cycle = self._cycle
+        timeout_message = ""
+        if cycle is not None and cycle.test_deadline is not None and time.monotonic() >= cycle.test_deadline:
+            timeout_message = f"SN {cycle.serial} 自动测试超时（{cycle.test_timeout_s} 秒）"
+        if not (self._stopping or snap.auto_stop_req or timeout_message):
             return False
         self._stopping = True
         self._cycle = None
         self._cancel_capture()
+        if timeout_message:
+            self.test_timed_out.emit(timeout_message)
         if not snap.auto_stop_req:
             self.plc.stop_auto(True)
-            self._notice("已请求停止自动测试，等待 PLC 确认零速")
+            reason = timeout_message or "已请求停止自动测试"
+            self._notice(f"{reason} · 等待 PLC 确认零速")
         elif snap.idle:
             self.plc.stop_auto(False)
             self._stopping = False
@@ -216,7 +228,7 @@ class StationCoordinatorWorker(QThread):
         else:
             self._manual_action(snap, *args)
 
-    def _start_cycle(self, snap: PlcSnapshot, recipe: MotorRecipe, serial: str) -> None:
+    def _start_cycle(self, snap: PlcSnapshot, recipe: MotorRecipe, serial: str, timeout_s: int = 0) -> None:
         reason = snap.auto_start_block_reason
         if not serial.strip():
             reason = "请先确认 SN"
@@ -226,9 +238,12 @@ class StationCoordinatorWorker(QThread):
             self._notice(f"开始自动测试未下发 · {reason}")
             return
         sequence = _next_sequence(snap.auto_start_seq, snap.auto_start_ack_seq)
+        now = time.monotonic()
         cycle = _Cycle(
-            serial, sequence, snap.measure_req_seq, time.monotonic() + self.ACK_TIMEOUT_S,
+            serial, sequence, snap.measure_req_seq, now + self.ACK_TIMEOUT_S,
             SpringbackCompensator(recipe, polarity=self._polarity),
+            test_timeout_s=timeout_s,
+            test_deadline=now + timeout_s if timeout_s else None,
         )
         # 先记下待确认的请求。若写入响应丢失，重连按中止处理。
         self._cycle = cycle
@@ -376,7 +391,10 @@ class StationCoordinatorWorker(QThread):
         self._mode_pending = (mode, time.monotonic() + self.ACK_TIMEOUT_S)
         self._notice("已请求切换模式，等待 PLC 确认")
 
-    def _manual_action(self, snap: PlcSnapshot, action: ManualAction, command: int, recipe: MotorRecipe) -> None:
+    def _manual_action(
+        self, snap: PlcSnapshot, action: ManualAction, command: int, recipe: MotorRecipe,
+        angle_deg: Optional[float] = None,
+    ) -> None:
         reason = snap.manual_block_reason
         if self._cycle or self._capture or self._mode_pending:
             reason = "已有测试或模式切换正在处理"
@@ -386,9 +404,14 @@ class StationCoordinatorWorker(QThread):
             self._notice(f"手动动作未下发 · {reason}")
             return
         sequence = _next_sequence(snap.manual_cmd_seq, snap.manual_ack_seq)
-        self.plc.send_manual(action, command, sequence, recipe)
+        if action is ManualAction.SERVO_INDEX:
+            self.plc.send_manual(action, command, sequence, recipe, angle_deg=angle_deg)
+            message = f"已发送伺服相对旋转 {angle_deg:+.3f}° · 手动序号 {sequence}"
+        else:
+            self.plc.send_manual(action, command, sequence, recipe)
+            message = f"已发送手动动作 {sequence}"
         self._manual_pending = (sequence, time.monotonic() + self.ACK_TIMEOUT_S)
-        self._notice(f"已发送手动动作 {sequence}，等待 PLC 确认")
+        self._notice(f"{message}，等待 PLC 确认")
 
     def _service_auxiliary(self, snap: PlcSnapshot) -> None:
         now = time.monotonic()

@@ -9,8 +9,10 @@ from models.calibration import ManualAction, PlcMode, PlcSnapshot, PlcStatus
 class PlcControls(QFrame):
     start_requested = Signal()
     stop_requested = Signal()
+    test_timeout_requested = Signal()
     mode_requested = Signal(object)
     manual_requested = Signal(object, int)
+    manual_index_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -33,6 +35,9 @@ class PlcControls(QFrame):
         for mode, button in self.mode_buttons.items():
             auto_row.addWidget(button)
             button.clicked.connect(lambda _checked=False, mode=mode: self.mode_requested.emit(mode))
+        self.test_timeout_button = QPushButton()
+        self.test_timeout_button.clicked.connect(self.test_timeout_requested)
+        auto_row.addWidget(self.test_timeout_button)
         self.start_button = QPushButton("开始自动测试")
         self.stop_button = QPushButton("停止自动测试")
         self.start_button.clicked.connect(self.start_requested)
@@ -59,6 +64,14 @@ class PlcControls(QFrame):
                 button.clicked.connect(
                     lambda _checked=False, action=action, command=command: self.manual_requested.emit(action, command)
                 )
+        self.manual_index_button = QPushButton("伺服转角")
+        self.manual_index_button.clicked.connect(self.manual_index_requested)
+        self.manual_buttons[ManualAction.SERVO_INDEX, 1] = self.manual_index_button
+        manual_row.addWidget(self.manual_index_button)
+
+    def set_test_timeout(self, seconds: int) -> None:
+        limit = f"{seconds} 秒" if seconds else "不限时"
+        self.test_timeout_button.setText(f"测试时限 · {limit}")
 
     def update_state(self, snap: PlcSnapshot, *, auxiliary_pending: bool) -> None:
         if snap.connected:

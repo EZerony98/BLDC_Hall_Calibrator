@@ -1,3 +1,4 @@
 {
-  "adjust_dir_polarity": 1
+  "adjust_dir_polarity": 1,
+  "auto_test_timeout_s": 3
 }

@@ -6,11 +6,13 @@ import os
 import sys
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Dict, List, Optional
 
 from models.calibration import MotorRecipe
 
 ENGINEER_PASSWORD_KEY = "BLDC_ENGINEER_PASSWORD"
+MAX_AUTO_TEST_TIMEOUT_S = 2**31 - 1
 
 
 class ConfigAndRecipeManager:
@@ -33,6 +35,23 @@ class ConfigAndRecipeManager:
         if plc.get("enabled", False):
             plc = {**plc, **self._read_config("process")}
         return {**app, "labjack": devices["labjack"], "omron_plc": plc}
+
+    @property
+    def auto_test_timeout_s(self) -> int:
+        seconds = self.settings["omron_plc"].get("auto_test_timeout_s", 0)
+        return seconds if type(seconds) is int and 0 <= seconds <= MAX_AUTO_TEST_TIMEOUT_S else 0
+
+    def save_auto_test_timeout(self, seconds: int) -> None:
+        if type(seconds) is not int or not 0 <= seconds <= MAX_AUTO_TEST_TIMEOUT_S:
+            raise ValueError("测试时限须以非负整数秒设置")
+        path = self.config_dir / "process.json"
+        process = self._read_config("process")
+        process["auto_test_timeout_s"] = seconds
+        with TemporaryDirectory(dir=self.config_dir) as folder:
+            staged = Path(folder) / path.name
+            staged.write_text(json.dumps(process, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            staged.replace(path)
+        self.settings["omron_plc"]["auto_test_timeout_s"] = seconds
 
     @staticmethod
     def engineer_password_file() -> Path:
