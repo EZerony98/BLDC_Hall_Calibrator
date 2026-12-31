@@ -85,6 +85,7 @@ class FinsPlcDriverTests(unittest.TestCase):
             self.assertFalse(self.driver.is_connected)
 
     def test_manual_requires_optional_mapping_and_sends_one_nonzero_command(self):
+        self.config["manual_mech_enabled"] = False
         self.config["addresses"]["pc_manual_drag_cmd"] = None
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
             udp = self._bind(socket_factory)
@@ -108,6 +109,7 @@ class FinsPlcDriverTests(unittest.TestCase):
             self.assertEqual(self._writes(udp), [(3600, (0, 0, 1)), (3603, (51,)), (3606, (1,))])
 
     def test_manual_index_waits_until_plc_upgrade_is_enabled(self):
+        self.config["manual_mech_enabled"] = False
         with patch("drivers.plc_fins.socket.socket") as socket_factory:
             udp = self._bind(socket_factory)
             self.driver.read_snapshot()

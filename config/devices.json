@@ -18,7 +18,7 @@
   },
   "omron_plc": {
     "enabled": true,
-    "manual_mech_enabled": false,
+    "manual_mech_enabled": true,
     "ip_address": "192.168.250.1",
     "poll_interval_ms": 50,
     "transport": "udp",
